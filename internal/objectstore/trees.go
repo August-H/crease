@@ -65,23 +65,21 @@ func (s Store) UpdateTree(root string, changes Snapshot) (string, error) {
 				entries[en.Name] = en
 			}
 		}
+		// Apply file deletions first so a deleted file can be replaced by a directory.
 		for name, f := range u.files {
-			if u.dirs[name] != nil {
-				return "", false, errors.New("file/directory collision")
+			if f.ID != "" {
+				continue
 			}
-			if f.ID == "" {
+			if en, ok := entries[name]; ok && en.Mode != "tree" {
 				delete(entries, name)
-			} else {
-				if en, ok := entries[name]; ok && en.Mode == "tree" {
-					return "", false, errors.New("file/directory transitions are unsupported")
-				}
-				entries[name] = model.Entry{Name: name, Mode: f.Mode, ID: f.ID}
 			}
 		}
+		// Apply directory updates next so a directory whose children are all deleted
+		// disappears before any replacement file is inserted at the same name.
 		for name, child := range u.dirs {
 			old := entries[name]
 			if old.ID != "" && old.Mode != "tree" {
-				return "", false, errors.New("file/directory transitions are unsupported")
+				return "", false, errors.New("file/directory collision")
 			}
 			next, empty, e := write(old.ID, child, depth+1)
 			if e != nil {
@@ -92,6 +90,19 @@ func (s Store) UpdateTree(root string, changes Snapshot) (string, error) {
 			} else {
 				entries[name] = model.Entry{Name: name, Mode: "tree", ID: next}
 			}
+		}
+		// Apply file additions and edits last, rejecting collisions with surviving directories.
+		for name, f := range u.files {
+			if f.ID == "" {
+				continue
+			}
+			if en, ok := entries[name]; ok && en.Mode == "tree" {
+				return "", false, errors.New("file/directory collision")
+			}
+			entries[name] = model.Entry{Name: name, Mode: f.Mode, ID: f.ID}
+		}
+		if depth > 0 && len(entries) == 0 {
+			return "", true, nil
 		}
 		t := model.Tree{Entries: []model.Entry{}}
 		for _, en := range entries {

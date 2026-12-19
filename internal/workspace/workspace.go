@@ -53,6 +53,7 @@ type Workspace struct {
 	baseID              string
 	base                objectstore.Snapshot
 	afterJournal        func() error
+	afterRemove         func() error
 	afterWrite          func(string) error
 	beforeRemoveJournal func() error
 }
@@ -1022,25 +1023,27 @@ func (w *Workspace) checkout(branch, head string, move, force bool, sparse []str
 		return e
 	}
 	j := Journal{From: visible(from, w.Sparse()), To: visible(full, sparse), Full: full, Branch: branch, Head: head, Move: move, Sparse: sparse, Merge: merge}
+	if e = checkSnapshotCollisions(j.From); e != nil {
+		return e
+	}
+	if e = checkSnapshotCollisions(j.To); e != nil {
+		return e
+	}
+	if e = checkSnapshotCollisions(j.Full); e != nil {
+		return e
+	}
+	removedFiles := removedSet(j.From, j.To)
 	for p := range j.From {
-		if _, e := w.SafePath(p); e != nil {
+		if e := w.checkFromPath(p, j.To, false); e != nil {
 			return e
 		}
 	}
 	for p, f := range j.To {
-		file, e := w.SafePath(p)
-		if e != nil {
-			return e
-		}
-		if !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
+		if !model.ValidPath(p) || !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
 			return errors.New("invalid checkout entry")
 		}
-		if _, ok := j.From[p]; !ok {
-			if _, e = os.Lstat(file); e == nil {
-				return fmt.Errorf("untracked path would be overwritten: %s", p)
-			} else if !os.IsNotExist(e) {
-				return e
-			}
+		if e := w.checkTargetPath(p, j.From, removedFiles, false); e != nil {
+			return e
 		}
 		o, e := w.Store.Get(f.ID)
 		if e != nil {
@@ -1112,16 +1115,27 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 		return errors.New("operation journal does not match its commit")
 	}
 	for _, s := range []objectstore.Snapshot{j.From, j.To, j.Full} {
+		if e := checkSnapshotCollisions(s); e != nil {
+			return e
+		}
 		for p, f := range s {
-			if _, e := w.SafePath(p); e != nil {
-				return e
-			}
-			if !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
+			if !model.ValidPath(p) || !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
 				return errors.New("invalid operation journal")
 			}
 		}
 	}
-	for _, f := range j.To {
+	removedFiles := removedSet(j.From, j.To)
+	targetDirs := snapshotDirs(j.To)
+	removedDirs := mapDirs(removedFiles)
+	for p := range j.From {
+		if e := w.checkFromPath(p, j.To, recovering); e != nil {
+			return e
+		}
+	}
+	for p, f := range j.To {
+		if e := w.checkTargetPath(p, j.From, removedFiles, recovering); e != nil {
+			return e
+		}
 		o, e := w.Store.Get(f.ID)
 		if e != nil {
 			return e
@@ -1131,7 +1145,37 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 		}
 	}
 	if recovering {
-		for p := range union(j.From, j.To) {
+		for _, p := range slices.Sorted(maps.Keys(union(j.From, j.To))) {
+			st, anc, e := w.inspectPath(p)
+			if os.IsNotExist(e) {
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			if anc != "" {
+				if !st.Mode().IsRegular() {
+					return fmt.Errorf("symlinks and special files are unsupported: %s", anc)
+				}
+				_, inFrom := j.From[anc]
+				_, inTo := j.To[anc]
+				if inFrom || inTo {
+					continue
+				}
+				return fmt.Errorf("path changed after interruption; save it elsewhere before recovering: %s", anc)
+			}
+			if st.IsDir() {
+				if removedFiles[p] && targetDirs[p] {
+					continue
+				}
+				if _, inTo := j.To[p]; inTo && removedDirs[p] {
+					continue
+				}
+				return fmt.Errorf("path changed after interruption; save it elsewhere before recovering: %s", p)
+			}
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("symlinks and special files are unsupported: %s", p)
+			}
 			f, e := w.ReadFile(p)
 			if os.IsNotExist(e) {
 				continue
@@ -1145,24 +1189,38 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 		}
 	}
 	var removed []string
-	for p := range j.From {
-		if _, ok := j.To[p]; !ok {
-			removed = append(removed, p)
-		}
+	for p := range removedFiles {
+		removed = append(removed, p)
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(removed)))
 	for _, p := range removed {
-		file, e := w.SafePath(p)
-		if e != nil {
+		st, anc, e := w.inspectPath(p)
+		if e != nil && !os.IsNotExist(e) {
 			return e
 		}
-		if e = os.Remove(file); e != nil && !os.IsNotExist(e) {
-			return e
+		if anc != "" {
+			// An ancestor has already been replaced by a target regular file during recovery.
+			continue
+		}
+		file := filepath.Join(w.Root, filepath.FromSlash(p))
+		if e == nil {
+			if st.IsDir() && recovering && targetDirs[p] {
+				// p has already transitioned from a file to a target directory during recovery.
+				continue
+			}
+			if e = os.Remove(file); e != nil && !os.IsNotExist(e) {
+				return e
+			}
 		}
 		for dir := filepath.Dir(file); dir != w.Root; dir = filepath.Dir(dir) {
-			if os.Remove(dir) != nil {
+			if e := os.Remove(dir); e != nil && !os.IsNotExist(e) {
 				break
 			}
+		}
+	}
+	if w.afterRemove != nil {
+		if e = w.afterRemove(); e != nil {
+			return e
 		}
 	}
 	toPaths := slices.Sorted(maps.Keys(j.To))
@@ -1275,6 +1333,187 @@ func union(a, b objectstore.Snapshot) map[string]bool {
 		out[p] = true
 	}
 	return out
+}
+
+func removedSet(from, to objectstore.Snapshot) map[string]bool {
+	out := map[string]bool{}
+	for p := range from {
+		if _, ok := to[p]; !ok {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+func snapshotDirs(s objectstore.Snapshot) map[string]bool {
+	out := map[string]bool{}
+	for p := range s {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			out[d] = true
+		}
+	}
+	return out
+}
+
+func mapDirs(paths map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for p := range paths {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			out[d] = true
+		}
+	}
+	return out
+}
+
+func checkSnapshotCollisions(s objectstore.Snapshot) error {
+	dirs := snapshotDirs(s)
+	for p := range s {
+		if dirs[p] {
+			return errors.New("file/directory collision")
+		}
+	}
+	return nil
+}
+
+// inspectPath walks components of p from w.Root without following symlinks.
+// If p or any parent does not exist, err is os.ErrNotExist.
+// If a strict ancestor exists as a non-directory, blockedAncestor names that
+// ancestor and st is its Lstat metadata. Symlinks always return an error.
+func (w *Workspace) inspectPath(p string) (os.FileInfo, string, error) {
+	if !model.ValidPath(p) {
+		return nil, "", fmt.Errorf("unsafe path %q", p)
+	}
+	parts := strings.Split(p, "/")
+	cur := w.Root
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		st, e := os.Lstat(cur)
+		if os.IsNotExist(e) {
+			return nil, "", os.ErrNotExist
+		}
+		if e != nil {
+			return nil, "", e
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("symlinks are unsupported: %s", p)
+		}
+		if i < len(parts)-1 && !st.IsDir() {
+			return st, strings.Join(parts[:i+1], "/"), nil
+		}
+		if i == len(parts)-1 {
+			return st, "", nil
+		}
+	}
+	return nil, "", os.ErrNotExist
+}
+
+func (w *Workspace) checkFromPath(p string, jTo objectstore.Snapshot, recovering bool) error {
+	st, anc, e := w.inspectPath(p)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	if anc != "" {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("symlinks and special files are unsupported: %s", anc)
+		}
+		if recovering {
+			if _, ok := jTo[anc]; ok {
+				return nil
+			}
+		}
+		return fmt.Errorf("path changed after interruption; save it elsewhere before recovering: %s", anc)
+	}
+	return nil
+}
+
+// verifyRemovableDir checks that every entry under dirRel on disk is either a
+// tracked regular file scheduled for removal or an ancestor directory of one.
+// It never follows symlinks, never applies .creaseignore, and never deletes anything.
+func (w *Workspace) verifyRemovableDir(dirRel string, removedFiles map[string]bool) error {
+	allowedFiles := map[string]bool{}
+	prefix := dirRel + "/"
+	for p := range removedFiles {
+		if strings.HasPrefix(p, prefix) {
+			allowedFiles[p] = true
+		}
+	}
+	if len(allowedFiles) == 0 {
+		return fmt.Errorf("untracked path would be overwritten: %s", dirRel)
+	}
+	allowedDirs := map[string]bool{dirRel: true}
+	for p := range allowedFiles {
+		for d := path.Dir(p); d != "." && d != dirRel; d = path.Dir(d) {
+			allowedDirs[d] = true
+		}
+	}
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		entries, e := os.ReadDir(filepath.Join(w.Root, filepath.FromSlash(rel)))
+		if e != nil {
+			return e
+		}
+		for _, entry := range entries {
+			child := rel + "/" + entry.Name()
+			st, e := os.Lstat(filepath.Join(w.Root, filepath.FromSlash(child)))
+			if e != nil {
+				return e
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlinks are unsupported: %s", child)
+			}
+			if st.IsDir() {
+				if !allowedDirs[child] {
+					return fmt.Errorf("untracked path would be overwritten: %s", child)
+				}
+				if e := walk(child); e != nil {
+					return e
+				}
+				continue
+			}
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("symlinks and special files are unsupported: %s", child)
+			}
+			if !allowedFiles[child] {
+				return fmt.Errorf("untracked path would be overwritten: %s", child)
+			}
+		}
+		return nil
+	}
+	return walk(dirRel)
+}
+
+func (w *Workspace) checkTargetPath(p string, jFrom objectstore.Snapshot, removedFiles map[string]bool, recovering bool) error {
+	st, anc, e := w.inspectPath(p)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	if anc != "" {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("symlinks and special files are unsupported: %s", anc)
+		}
+		if !removedFiles[anc] {
+			return fmt.Errorf("untracked path would be overwritten: %s", anc)
+		}
+		return nil
+	}
+	if st.IsDir() {
+		return w.verifyRemovableDir(p, removedFiles)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("symlinks and special files are unsupported: %s", p)
+	}
+	if !recovering {
+		if _, ok := jFrom[p]; !ok {
+			return fmt.Errorf("untracked path would be overwritten: %s", p)
+		}
+	}
+	return nil
 }
 
 func (w *Workspace) SetSparse(paths []string) error {
