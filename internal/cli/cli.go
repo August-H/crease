@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -61,7 +58,7 @@ Local commands:
   recover                          Finish an interrupted workspace update
   sparse [set PATH...|clear]        Select materialized paths, or restore all
   config user.name|user.email NAME Set repository-local authorship
-  fsck                             Verify all local branches offline; report deferred blobs
+  fsck [--json]                    Verify all local branches offline, including local work records
   monitor start|stop|status|run    Manage the optional local filesystem monitor
   key init|use|show|share|copy      Create, select, or share your SSH public key
 
@@ -77,15 +74,17 @@ Remote commands:
   fetch --commit ID                Fetch a merge candidate or historical commit
   pull [--ff-only] [origin BRANCH]  Fetch and fast-forward the current branch
   push [-u] [origin BRANCH]         Publish the current branch
-  access grant [KEY|-] [--clipboard] [--role read|write|admin]
-  access list | revoke [KEY|-] [--clipboard]
-  pr create --base main --title TITLE [--body TEXT]
-  pr list [--after ID] [--limit N]
-  pr [show|diff|approve|merge] ID    Merge accepts --wait
-  pr comment ID --body TEXT
-  job ID                           Show a merge job
-  policy checks [set NAME...|clear] Set required CI checks as an administrator
-  check JOB [--name NAME --head ID --status STATUS]
+  access grant [KEY|-] [--clipboard] [--role read|write|admin] [--json]
+  access list | revoke [KEY|-] [--clipboard] [--json]
+  pr create [--base main] --title TITLE [--body TEXT] [--expect-head ID] [--json]
+  pr list [--after ID] [--limit N] [--json]
+  pr show|diff ID [--expect-head ID] [--json]
+  pr approve|close ID [--expect-head ID] [--json]
+  pr merge ID [--expect-head ID] [--wait] [--json]
+  pr comment ID --body TEXT [--expect-head ID] [--json]
+  job ID [--wait] [--json]         Inspect or await a merge job
+  policy checks|protect [list|set NAME...|clear] [--json]
+  check JOB [--name NAME --head ID --status STATUS] [--json]
   backup --data DIR --output DIR   Back up a stopped server
   restore-server --input DIR --data DIR
   version [--json]                 Show version and JSON command support
@@ -182,6 +181,11 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return run(a, args, version)
 	}
 	switch command {
+	case "task":
+		// Checks release the coordinator while the external command runs.
+		if len(args) > 0 && args[0] == "check" {
+			return a.taskCheck(args[1:])
+		}
 	case "key":
 		return a.key(args)
 	case "monitor":
@@ -318,23 +322,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 	case "pr":
 		return a.pr(w, args)
 	case "job":
-		if len(args) != 1 {
-			return errors.New("usage: crease job ID")
-		}
-		id, e := strconv.ParseInt(args[0], 10, 64)
-		if e != nil {
-			return e
-		}
-		c, e := a.connect(w)
-		if e != nil {
-			return e
-		}
-		defer c.Close()
-		res, e := c.Call(protocol.Request{Op: "job_get", ID: id})
-		if e == nil {
-			fmt.Fprintf(out, "job %d: %s %s\nCandidate: %s\n", res.Job.ID, res.Job.State, res.Job.Message, res.Job.Head)
-		}
-		return e
+		return a.job(w, args)
 	case "fsck":
 		return a.fsck(w, args)
 	default:
@@ -948,6 +936,7 @@ func (a *app) access(w *workspace.Workspace, args []string) error {
 		}
 	}
 	f := a.flags("access")
+	asJSON := f.Bool("json", false, "print fingerprints and roles as JSON")
 	role := f.String("role", "read", "read, write, or admin")
 	fromClipboard := f.Bool("clipboard", false, "read the public key from the clipboard")
 	if e := parse(f, args[1:]); e != nil {
@@ -981,6 +970,16 @@ func (a *app) access(w *workspace.Workspace, args []string) error {
 	if e != nil {
 		return e
 	}
+	if *asJSON {
+		if op == "list" {
+			return writeJSON(a.out, map[string]any{"grants": append([]protocol.Grant{}, res.Grants...)})
+		}
+		result := map[string]any{"action": op, "fingerprint": fingerprint}
+		if op == "grant" {
+			result["role"] = *role
+		}
+		return writeJSON(a.out, result)
+	}
 	if op == "grant" {
 		fmt.Fprintf(a.out, "Granted %s access to %s.\n", *role, fingerprint)
 	}
@@ -993,147 +992,26 @@ func (a *app) access(w *workspace.Workspace, args []string) error {
 	return nil
 }
 
-func requestToken(w *workspace.Workspace, q protocol.Request) (string, error) {
-	b, _ := json.Marshal(q)
-	key := "pending:" + q.Op
-	var old struct {
-		Request string
-		Token   string
-	}
-	_ = json.Unmarshal([]byte(w.Config(key)), &old)
-	if old.Request == string(b) && old.Token != "" {
-		return old.Token, nil
-	}
-	var random [16]byte
-	if _, e := rand.Read(random[:]); e != nil {
-		return "", e
-	}
-	old.Request = string(b)
-	old.Token = hex.EncodeToString(random[:])
-	raw, _ := json.Marshal(old)
-	return old.Token, w.SetConfig(key, string(raw))
-}
-func (a *app) pr(w *workspace.Workspace, args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: crease pr create|list|show|diff|approve|comment|merge")
-	}
-	op := args[0]
-	f := a.flags("pr")
-	base := f.String("base", "main", "target branch")
-	title := f.String("title", "", "pull request title")
-	body := f.String("body", "", "description or comment")
-	after := f.Int64("after", 0, "pagination cursor")
-	lim := f.Int("limit", 50, "page size, up to 100")
-	wait := f.Bool("wait", false, "wait for the merge job")
-	if e := parse(f, args[1:]); e != nil {
-		return e
-	}
-	q := protocol.Request{Op: "pr_" + op, Title: *title, Body: *body, Cursor: *after, Limit: *lim}
-	if op == "show" {
-		q.Op = "pr_get"
-	}
-	switch op {
-	case "create":
-		if f.NArg() != 0 {
-			return errors.New("pr create takes flags only")
-		}
-		q.Source = w.Branch()
-		q.Target = *base
-	case "list":
-		if f.NArg() != 0 {
-			return errors.New("pr list takes flags only")
-		}
-	case "show", "diff", "approve", "comment", "merge":
-		if f.NArg() != 1 {
-			return errors.New("provide one pull request ID")
-		}
-		id, e := strconv.ParseInt(f.Arg(0), 10, 64)
-		if e != nil || id < 1 {
-			return errors.New("invalid pull request ID")
-		}
-		q.ID = id
-	default:
-		return errors.New("unknown pull request command")
-	}
-	c, e := a.connect(w)
-	if e != nil {
-		return e
-	}
-	defer c.Close()
-	if op == "approve" || op == "comment" || op == "merge" {
-		res, e := c.Call(protocol.Request{Op: "pr_get", ID: q.ID})
-		if e != nil {
-			return e
-		}
-		q.Head = res.PR.Head
-	}
-	if op == "create" || op == "merge" {
-		q.Token, e = requestToken(w, q)
-		if e != nil {
-			return e
-		}
-	}
-	res, e := c.Call(q)
-	if e != nil {
-		return e
-	}
-	if q.Token != "" {
-		_ = w.SetConfig("pending:"+q.Op, "")
-	}
-	if res.PR != nil && op != "diff" {
-		p := res.PR
-		fmt.Fprintf(a.out, "#%d %s [%s] %s -> %s (%s)\n", p.ID, p.Title, p.State, p.Source, p.Target, short(p.Head))
-		if op == "show" {
-			fmt.Fprintln(a.out, p.Body)
-			for _, comment := range res.Comments {
-				fmt.Fprintf(a.out, "comment %d by %s at %s\n%s\n", comment.ID, comment.Author, short(comment.Head), comment.Body)
-			}
-		}
-	}
-	for _, p := range res.PRs {
-		fmt.Fprintf(a.out, "#%d [%s] %s\n", p.ID, p.State, p.Title)
-	}
-	if res.Text != "" {
-		fmt.Fprint(a.out, res.Text)
-	}
-	if res.Job != nil {
-		job := res.Job
-		fmt.Fprintf(a.out, "job %d: %s\n", job.ID, job.State)
-		if *wait {
-			deadline := time.Now().Add(2 * time.Minute)
-			for time.Now().Before(deadline) {
-				if job.State == "merged" {
-					fmt.Fprintln(a.out, "Merged", short(job.Head))
-					return nil
-				}
-				if job.State == "failed" {
-					return errors.New(job.Message)
-				}
-				time.Sleep(100 * time.Millisecond)
-				r, e := c.Call(protocol.Request{Op: "job_get", ID: job.ID})
-				if e != nil {
-					return e
-				}
-				job = r.Job
-			}
-			return errors.New("merge is still queued; use crease job to check progress")
-		}
-	}
-	return nil
-}
-
 type fsckResult struct {
-	Verified int
-	Deferred int
+	Verified int `json:"verified"`
+	Deferred int `json:"deferred"`
 }
 
 func (a *app) fsck(w *workspace.Workspace, args []string) error {
-	if len(args) != 0 {
-		return errors.New("usage: crease fsck")
+	f := a.flags("fsck")
+	asJSON := f.Bool("json", false, "report verified and deferred object counts")
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("usage: crease fsck [--json]")
 	}
 	res, err := fsckWorkspace(w, w.Store.Verify)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(a.out, res)
 	}
 	fmt.Fprintf(a.out, "Verified %d cached objects; %d historical blobs deferred\n", res.Verified, res.Deferred)
 	return nil
@@ -1170,7 +1048,16 @@ func localBranchRoots(w *workspace.Workspace) ([]syncer.InventoryRoot, error) {
 	if _, err := w.Head(); err != nil {
 		return nil, err
 	}
-	rows, err := w.DB.Query(`SELECT name, head FROM branches ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, name`, w.Branch())
+	// A local revision can outlive the branch it came from. Keep saved
+	// checkpoints, pending submissions and reviewed candidates in the
+	// offline inventory. Ordinary branches win diagnostic attribution.
+	rows, err := w.DB.Query(`SELECT name,head FROM (
+		SELECT name,head,CASE WHEN name=? THEN 0 ELSE 1 END AS priority FROM branches
+		UNION ALL SELECT 'checkpoint/'||id,snapshot,2 FROM checkpoints
+		UNION ALL SELECT 'task/'||name,json_extract(CAST(data AS TEXT),'$.head'),3 FROM tasks
+		UNION ALL SELECT 'task-base/'||name,json_extract(CAST(data AS TEXT),'$.base'),4 FROM tasks
+		UNION ALL SELECT 'candidate/'||candidate,candidate,5 FROM task_plans
+	) ORDER BY priority,name`, w.Branch())
 	if err != nil {
 		return nil, err
 	}

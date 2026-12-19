@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS comments (id INTEGER PRIMARY KEY, pr INTEGER NOT NULL
 CREATE INDEX IF NOT EXISTS comments_listing ON comments(pr,id);
 CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', head TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, target_head TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, token TEXT NOT NULL, UNIQUE(repo,actor,token));
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state,id);
+CREATE INDEX IF NOT EXISTS jobs_review ON jobs(repo,pr,source,id);
+CREATE TABLE IF NOT EXISTS protected_branches (repo TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(repo,name));
 CREATE TABLE IF NOT EXISTS required_checks (repo TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(repo,name));
 CREATE TABLE IF NOT EXISTS checks (job INTEGER NOT NULL, candidate TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(job,candidate,name));
 CREATE TABLE IF NOT EXISTS diffs (base TEXT NOT NULL, head TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(base,head));
