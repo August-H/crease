@@ -2,6 +2,7 @@ import {spawn,execFileSync} from 'node:child_process'
 import {mkdtempSync,readFileSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {resolve} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import http from 'node:http'
 import net from 'node:net'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -38,21 +39,32 @@ if(process.env.DEMO_PUBLIC_KEY) {
   crease('-C','seed','access','grant','../developer.pub','--role','admin')
 }
 crease('clone',repo,'site')
-let history
-function refresh(){
-  const commits=JSON.parse(crease('-C','site','log','--json','-n','50')).commits
-  // Crease log follows the first parent. Include the editor task's commits too.
-  const seen=new Set(commits.map(c=>c.id))
-  for(const c of [...commits]){
-    if(c.parents.length<2||commits.length>=50)continue
-    const branch=JSON.parse(crease('-C','site','log','--json','-n','50',c.parents[1])).commits
-    for(const item of branch)if(!seen.has(item.id)&&commits.length<50){commits.push(item);seen.add(item.id)}
-  }
-  history=JSON.stringify({commits:[commits[0],...commits.slice(1).sort((a,b)=>b.time.localeCompare(a.time))]})
-  console.log('Serving paint at',JSON.parse(history).commits[0].id)
-}
-refresh()
+// A successful SSH push can precede the WebSocket closing. Check the
+// committed ref on each public read instead of guessing when a push finished.
+// All data still comes from an authenticated, fast-forward-only clone.
+const db=new DatabaseSync('data/server.db',{readOnly:true})
+const main=db.prepare(`
+  SELECT refs.head FROM refs JOIN repositories ON repositories.id = refs.repo
+  WHERE repositories.name = 'paint' AND refs.name = 'main'
+`)
 const files={'/':'index.html','/index.html':'index.html','/paint.js':'paint.js','/style.css':'style.css','/artwork.js':'artwork.js'}
+function snapshot(){
+  const history=crease('-C','site','log','--full-history','--json','-n','50')
+  const head=JSON.parse(history).commits[0].id
+  const assets=new Map()
+  for(const file of new Set(Object.values(files)))assets.set(file,readFileSync('site/'+file))
+  console.log('Serving paint at',head)
+  return {head,history,assets}
+}
+let published=snapshot()
+function current(){
+  if(main.get().head!==published.head){
+    crease('-C','site','pull','--ff-only')
+    // Swap history and assets together, only after every file is ready.
+    published=snapshot()
+  }
+  return published
+}
 const service=http.createServer((req,res)=>{
   const path=req.url.split('?')[0]
   res.setHeader('Cache-Control','no-store')
@@ -60,16 +72,18 @@ const service=http.createServer((req,res)=>{
   res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
   if(path==='/healthz')return res.end('ok')
   if(path==='/host-key')return res.end(pub+'\n')
-  if(path==='/history.json'){res.setHeader('Content-Type','application/json');return res.end(history)}
-  if(Object.hasOwn(files,path)){
+  if(path!=='/history.json'&&!Object.hasOwn(files,path))return res.writeHead(404).end()
+  try{
+    const {head,history,assets}=current()
+    res.setHeader('X-Crease-Revision',head)
+    if(path==='/history.json'){res.setHeader('Content-Type','application/json');return res.end(history)}
     const file=files[path]
-    try{
-      const data=readFileSync('site/'+file)
-      res.setHeader('Content-Type',({'js':'text/javascript','html':'text/html','css':'text/css'})[file.split('.')[1]]+'; charset=utf-8')
-      return res.end(data)
-    }catch{}
+    res.setHeader('Content-Type',({'js':'text/javascript','html':'text/html','css':'text/css'})[file.split('.')[1]]+'; charset=utf-8')
+    return res.end(assets.get(file))
+  }catch(err){
+    console.error('Could not publish the current revision:',err.message)
+    res.writeHead(503,{'Retry-After':'1'}).end('Current revision unavailable')
   }
-  res.writeHead(404).end()
 })
 const wss=new WebSocketServer({noServer:true,maxPayload:1024*1024})
 service.on('upgrade',(req,socket,head)=>{
@@ -78,24 +92,8 @@ service.on('upgrade',(req,socket,head)=>{
     const pipe=createWebSocketStream(ws), tcp=net.connect(sshPort,'127.0.0.1')
     tcp.on('error',()=>pipe.destroy())
     pipe.on('error',()=>tcp.destroy())
-    pipe.on('close',()=>{tcp.destroy();schedulePull()})
+    pipe.on('close',()=>tcp.destroy())
     tcp.pipe(pipe).pipe(tcp)
   })
 })
-// Only publish an authenticated main-branch push. Never serve the working directory.
-child.on('error',err=>{throw err})
-let busy=false, timer
-function schedulePull(){
-  clearTimeout(timer)
-  timer=setTimeout(publish,400)
-}
-function publish(){
-  if(busy)return schedulePull()
-  busy=true
-  const pull=spawn('crease',['-C','site','pull','--ff-only'],{stdio:'ignore'})
-  pull.on('exit',code=>{
-    busy=false
-    if(code===0 && crease('-C','site','rev-parse','HEAD').trim()!==JSON.parse(history).commits[0].id)refresh()
-  })
-}
 service.listen(Number(process.env.PORT||10000),process.env.BIND||'0.0.0.0')

@@ -1,6 +1,6 @@
 FROM golang:1.26-bookworm AS build
 WORKDIR /build
-ARG CREASE_REV=52b6db01ab72fd05c158d1dafe1a132c030241ef
+ARG CREASE_REV=e483905dcfc1846086df8e05a24a2ddf2184e291
 RUN git init . && git remote add origin https://github.com/August-H/crease.git && \
     git fetch --depth=1 origin "$CREASE_REV" && git checkout --detach FETCH_HEAD && \
     CGO_ENABLED=0 go build -p 2 -trimpath -ldflags="-s -w" -o /usr/local/bin/crease ./cmd/crease
