@@ -1,4 +1,4 @@
-.PHONY: build test check fmt release benchmark stress
+.PHONY: build test check fmt release benchmark stress agent-test
 
 build:
 	go build -trimpath -o bin/crease ./cmd/crease
@@ -22,3 +22,6 @@ benchmark: build
 
 stress: build
 	python3 scripts/stress.py --binary bin/crease
+
+agent-test: build
+	python3 -B scripts/agent_workflow.py --binary bin/crease

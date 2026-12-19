@@ -155,6 +155,13 @@ func (a *app) commit(w *workspace.Workspace, args []string) error {
 	f.BoolVar(quiet, "quiet", false, "suppress the summary")
 	asJSON := f.Bool("json", false, "print the published commit as JSON")
 	var guard workspace.CommitGuard
+	f.Func("hunk", "select a reviewed text edit (repeatable)", func(id string) error {
+		if !model.ValidID(id) {
+			return errors.New("expected a full hunk ID")
+		}
+		guard.Hunks = append(guard.Hunks, id)
+		return nil
+	})
 	addRefGuards(f, w)
 	expectID(f, "expect-tree", &guard.Tree)
 	expectID(f, "expect-plan", &guard.Plan)
@@ -170,6 +177,11 @@ func (a *app) commit(w *workspace.Workspace, args []string) error {
 	paths, err := w.ProjectPaths(a.cwd, paths)
 	if err != nil {
 		return err
+	}
+	if len(guard.Hunks) != 0 {
+		if err := a.prepareHunks(w, paths); err != nil {
+			return err
+		}
 	}
 	if *dryRun {
 		return a.previewCommit(w, paths, guard, *asJSON, *patch)
