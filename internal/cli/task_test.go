@@ -194,3 +194,67 @@ func TestTaskStackAndConflict(t *testing.T) {
 		t.Fatal("stack not landed")
 	}
 }
+
+func TestTaskOfflineInventory(t *testing.T) {
+	dir := taskRepo(t)
+	type counts struct{ Verified, Deferred int }
+	verify := func() int {
+		var stats counts
+		must(t, json.Unmarshal([]byte(runLocalCLI(t, dir, "fsck", "--json")), &stats))
+		if stats.Deferred != 0 || stats.Verified == 0 {
+			t.Fatal(stats)
+		}
+		return stats.Verified
+	}
+	start := verify()
+	put(t, dir, "base", "save locally")
+	runLocalCLI(t, dir, "checkpoint", "save")
+	if verify() != start+3 {
+		t.Fatal("checkpoint closure omitted")
+	}
+	put(t, dir, "base", "v1")
+	w := taskJSON[workspace.Task](t, dir, "start", "one", "--", "base")
+	tip := taskEdit(t, w.Path, "base", "modified")
+	runLocalCLI(t, dir, "task", "submit", "one")
+	if got := verify(); got != start+6 || runLocalCLI(t, dir, "rev-parse", tip[:12]) != tip {
+		t.Fatalf("missing submission (%d)", got)
+	}
+	p := taskJSON[workspace.TaskPlan](t, dir, "plan", "one")
+	if got := verify(); got != start+7 || runLocalCLI(t, dir, "rev-parse", p.Candidate[:12]) != p.Candidate {
+		t.Fatalf("missing candidate (%d)", got)
+	}
+}
+
+func TestTaskBatchWithIndependentEditsAndMovedTarget(t *testing.T) {
+	dir := taskRepo(t)
+	taskEdit(t, dir, "base", "start\nkeep\nend\n")
+	taskEdit(t, dir, "untouched", "preserved")
+	taskEdit(t, dir, "removed", "old")
+	a := taskJSON[workspace.Task](t, dir, "start", "first", "--", "base", "removed")
+	b := taskJSON[workspace.Task](t, dir, "start", "last", "--shared", "--", "base")
+	taskEdit(t, a.Path, "base", "first\nkeep\nend\n")
+	must(t, os.Remove(filepath.Join(a.Path, "removed")))
+	runLocalCLI(t, a.Path, "commit", "-m", "delete")
+	taskEdit(t, b.Path, "base", "start\nkeep\nlast\n")
+	for _, name := range []string{"first", "last"} {
+		runLocalCLI(t, dir, "task", "submit", name)
+	}
+	for _, moved := range []bool{false, true} {
+		if moved {
+			taskEdit(t, dir, "new", "other")
+		}
+		p := taskJSON[workspace.TaskPlan](t, dir, "plan", "first", "last")
+		if !model.ValidID(p.Candidate) || runLocalCLI(t, dir, "show", p.Candidate+":base") != "first\nkeep\nlast" {
+			t.Fatal("incorrect combined result")
+		}
+		if moved {
+			runLocalCLI(t, dir, "task", "land", p.Candidate)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "removed")); !os.IsNotExist(err) {
+		t.Fatal("deletion missing")
+	}
+	if get(t, dir, "untouched") != "preserved" || get(t, dir, "new") != "other" {
+		t.Fatal("unrelated paths changed")
+	}
+}
