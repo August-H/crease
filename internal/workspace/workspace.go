@@ -448,11 +448,41 @@ func (w *Workspace) ignored(p string, isDir bool, patterns []string) bool {
 	}
 	return false
 }
-func (w *Workspace) discover(start string) ([]string, error) {
-	var out []string
-	prefix := w.Sparse()
+func (w *Workspace) ignorePatterns() []string {
 	b, _ := os.ReadFile(filepath.Join(w.Root, ".creaseignore"))
-	patterns := strings.Split(string(b), "\n")
+	if len(b) == 0 {
+		return nil
+	}
+	raw := strings.Split(string(b), "\n")
+	out := raw[:0]
+	for _, line := range raw {
+		pat := strings.TrimSpace(line)
+		if pat == "" || strings.HasPrefix(pat, "#") {
+			continue
+		}
+		out = append(out, pat)
+	}
+	return out
+}
+func (w *Workspace) discover(start string) ([]string, error) {
+	return w.discoverWith(start, w.Sparse(), w.ignorePatterns())
+}
+func (w *Workspace) discoverWith(start string, prefix, patterns []string) ([]string, error) {
+	if start != w.Root && len(patterns) > 0 {
+		rel, e := filepath.Rel(w.Root, start)
+		if e != nil {
+			return nil, e
+		}
+		p := filepath.ToSlash(rel)
+		if p != "." {
+			for i := 0; i < len(p); i++ {
+				if p[i] == '/' && w.ignored(p[:i], true, patterns) {
+					return nil, nil
+				}
+			}
+		}
+	}
+	var out []string
 	e := filepath.WalkDir(start, func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -479,6 +509,9 @@ func (w *Workspace) discover(start string) ([]string, error) {
 		}
 		return nil
 	})
+	if e == nil && len(out) > 1 {
+		sort.Strings(out)
+	}
 	return out, e
 }
 func (w *Workspace) Add(args []string, cwd string) error {
