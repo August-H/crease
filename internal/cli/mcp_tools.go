@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	registerStandalone("mcp", "mcp [--write [--worktrees DIRECTORY]]", "Serve agent tools over stdio", (*app).mcp)
+	registerStandalone("mcp", "mcp [--write [--worktrees DIRECTORY] [--land]]", "Serve agent tools over stdio", (*app).mcp)
 }
 
 // The advertised input schema doubles as the validation rules. Only tools
@@ -48,7 +48,7 @@ type mcpField struct {
 	Items       *mcpField `json:"items,omitempty"`
 }
 
-func mcpTools(write, worktrees bool) []mcpTool {
+func mcpTools(write, worktrees, land bool) []mcpTool {
 	str := func(desc string, max int) mcpField {
 		return mcpField{Type: "string", Description: desc, MinLength: 1, MaxLength: max}
 	}
@@ -88,7 +88,18 @@ func mcpTools(write, worktrees bool) []mcpTool {
 	})
 	add("merge_preview", "Predict merge strategy, checkout blockers, paths and conflicts without changing HEAD or files.", false, fields{"ref": ref}, "ref")
 	add("checkpoints", "List saved local checkpoints, newest first.", false, fields{})
+	task := str("Task name, a single directory component.", 195)
+	patch := mcpField{Type: "boolean", Description: "Include the unified patch."}
+	add("task_list", "List assignments, paths, owners and submission IDs.", false, fields{})
+	add("task_show", "Inspect a task and the changes in its latest submission.", false, fields{"name": task, "patch": patch}, "name")
+	add("task_events", "Read the handoff history for one task.", false, fields{"name": task}, "name")
+	add("task_checks", "List required checks and recorded results on an exact candidate.", false, fields{"candidate": id}, "candidate")
 	if write {
+		add("task_plan", "Compose ordered submissions. Review the patch and conflicts. An empty candidate cannot be landed.", true, fields{"tasks": {Type: "array", Description: "Task names in merge order, prerequisites first.", Items: &task, MinItems: 1, MaxItems: 128}, "patch": patch}, "tasks")
+		if land {
+			add("task_land", "Check out the exact reviewed candidate after checking target, submissions and check results.", true, fields{"candidate": id}, "candidate")
+			tools[len(tools)-1].Annotations["destructiveHint"] = true
+		}
 		add("checkpoint_save", "Save the tracked workspace as a local checkpoint without moving HEAD.", true, fields{"message": message})
 		add("track", "Track named regular files on the expected branch and HEAD. Returns separate tracked and skipped lists. Does not commit.", true, fields{
 			"branch": branch, "head": str("Full current HEAD ID or unborn.", 64), "paths": paths,
@@ -97,6 +108,11 @@ func mcpTools(write, worktrees bool) []mcpTool {
 			"message": message, "plan": str("Exact plan ID from crease_commit_preview.", 64), "paths": paths,
 		}, "message", "plan")
 		if worktrees {
+			scope := paths
+			scope.Description = "Explicit file and directory claims relative to the repository root."
+			check := str("Required local check name.", 200)
+			add("task_start", "Assign a task at the pinned branch tip. Its name becomes the new worker directory.", true, fields{"name": task, "owner": str("Owner label.", 256), "title": message, "branch": branch, "head": id, "paths": scope, "require": {Type: "array", Description: "Checks required before landing.", Items: &check, MinItems: 1, MaxItems: 128}}, "name", "branch", "head", "paths")
+			add("task_submit", "Collect the committed worker tip for review. Requires an exact worker head.", true, fields{"name": task, "head": id, "summary": message}, "name", "head")
 			dir := str("Single directory name under the configured worktree parent.", 180)
 			add("worktree_add", "Create an isolated local worktree from a pinned commit in a new directory.", true, fields{
 				"directory": dir, "branch": branch, "base": id,
@@ -184,6 +200,9 @@ func (a *app) callMCPTool(w *workspace.Workspace, name string, arg mcpArguments,
 	ref := arg.str("ref")
 	if ref == "" {
 		ref = "HEAD"
+	}
+	if op, ok := strings.CutPrefix(name, "crease_task_"); ok {
+		return a.mcpTask(w, op, arg, workers)
 	}
 	switch name {
 	case "crease_status":

@@ -33,18 +33,19 @@ type mcpServer struct {
 func (a *app) mcp(args []string, version string) error {
 	f := a.flags("mcp")
 	write := f.Bool("write", false, "allow guarded local writes")
+	land := f.Bool("land", false, "allow landing reviewed task candidates")
 	workers := f.String("worktrees", "", "existing parent directory for isolated worktrees")
 	if err := parse(f, args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || (*workers != "" && !*write) {
-		return errors.New("usage: crease mcp [--write [--worktrees DIRECTORY]]")
+	if f.NArg() != 0 || ((*workers != "" || *land) && !*write) {
+		return errors.New("usage: crease mcp [--write [--worktrees DIRECTORY] [--land]]")
 	}
 	w, err := workspace.Find(a.cwd)
 	if err != nil {
 		return err
 	}
-	s := mcpServer{root: w.Root, version: version, tools: mcpTools(*write, *workers != "")}
+	s := mcpServer{root: w.Root, version: version, tools: mcpTools(*write, *workers != "", *land)}
 	w.Close()
 	s.metadata, err = os.Stat(filepath.Join(s.root, ".crease", "state.db"))
 	if err != nil {
@@ -259,7 +260,7 @@ func (s *mcpServer) call(name string, args mcpArguments) (json.RawMessage, error
 	if err = w.Ready(); err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(name, "crease_worktree_") {
+	if strings.HasPrefix(name, "crease_worktree_") || name == "crease_task_start" || name == "crease_task_submit" {
 		if pending, err := w.MergeState(); err != nil {
 			return nil, err
 		} else if pending != nil {

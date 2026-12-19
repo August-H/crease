@@ -27,6 +27,9 @@ func TestMCPServerProcess(t *testing.T) {
 	if os.Getenv("CREASE_TEST_MCP_WRITE") == "1" {
 		args = append(args, "--write")
 	}
+	if os.Getenv("CREASE_TEST_MCP_LAND") == "1" {
+		args = append(args, "--land")
+	}
 	if workers := os.Getenv("CREASE_TEST_MCP_WORKERS"); workers != "" {
 		args = append(args, "--worktrees", workers)
 	}
