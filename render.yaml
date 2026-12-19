@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: crease-pigment
+    runtime: docker
+    plan: free
+    branch: demo/paint
+    healthCheckPath: /healthz
+    autoDeployTrigger: off
+    envVars:
+      - key: DEMO_PUBLIC_KEY
+        sync: false
