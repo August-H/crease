@@ -6,7 +6,7 @@ RUN git init . && git remote add origin https://github.com/August-H/crease.git &
     CGO_ENABLED=0 go build -p 2 -trimpath -ldflags="-s -w" -o /usr/local/bin/crease ./cmd/crease
 
 # The Render checkout has no .git folder. Recreate just the public editor history.
-ARG PAINT_REV=046f3781a24f67d0a9bb0c6e8cf334c5187bf3de
+ARG PAINT_REV=686e3c14ae1726061bf43c27a44506d932f41c7b
 RUN git fetch origin refs/heads/demo/paint && git branch seeded "$PAINT_REV" && \
     git branch -M seeded main && git bundle create /paint.bundle refs/heads/main
 
