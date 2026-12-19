@@ -1260,6 +1260,9 @@ func (w *Workspace) Untrack(p string) error {
 	if !model.ValidPath(p) {
 		return errors.New("invalid path")
 	}
-	_, e := w.DB.Exec(`DELETE FROM tracked WHERE path=? OR substr(path,1,?)=?`, p, len(p)+1, p+"/")
+	// In UTF-8/BINARY collation, '/' (0x2f) is immediately followed by '0' (0x30),
+	// so path>=p+"/" AND path<p+"0" matches exactly descendants of p without
+	// SQLite LIKE wildcards or substr byte/character length mismatches.
+	_, e := w.DB.Exec(`DELETE FROM tracked WHERE path=? OR (path>=? AND path<?)`, p, p+"/", p+"0")
 	return e
 }
