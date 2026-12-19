@@ -128,6 +128,11 @@ function crop(){
   if(!selection)return choose('Crop')
   const {x,y,w,h}=selection;transform('Crop',w,h,(c,a)=>c.drawImage(a,-x,-y));choose('Select')
 }
+function invert(){
+  const {x,y,w,h}=area(),a=copy(layers[at].bitmap),c=a.getContext('2d'),pixels=c.getImageData(x,y,w,h)
+  for(let i=0;i<pixels.data.length;i+=4)for(let j=0;j<3;j++)pixels.data[i+j]=255-pixels.data[i+j]
+  c.putImageData(pixels,x,y);layers[at].bitmap=a;record('Invert colors','wand-sparkles')
+}
 function effect(label,filter){
   const c=canvas().getContext('2d');limit(c);c.filter=filter;c.drawImage(layers[at].bitmap,0,0)
   const result=copy(layers[at].bitmap),out=result.getContext('2d');limit(out);out.clearRect(0,0,W,H);out.drawImage(c.canvas,0,0)
@@ -417,7 +422,7 @@ const menus={
  Edit:[['Undo',click('undo'),'Ctrl Z'],['Redo',click('redo'),'Ctrl Y'],['Cut',()=>copyArea(true),'Ctrl X'],['Copy',()=>copyArea(),'Ctrl C'],['Paste as layer',paste,'Ctrl V'],['Select all',allPixels,'Ctrl A'],['Deselect',deselect,'Esc'],['Clear',clearArea,'Del']],
  Image:[['Resize…',resize],['Crop to selection',crop],['Rotate 90° clockwise',()=>transform('Rotate',H,W,(c,a)=>{c.translate(H,0);c.rotate(Math.PI/2);c.drawImage(a,0,0)})],['Flip horizontal',()=>flip(true)],['Flip vertical',()=>flip(false)],['Flatten',()=>{const a=copy(image);layers=[];at=-1;make('Background').drawImage(a,0,0);record('Flatten')}]],
  Layers:[['New layer',add],['Rename…',rename],['Duplicate',click('duplicate')],['Merge down',click('merge')],['Delete',click('remove')]],
- Adjustments:[['Brightness…',()=>adjust('Brightness',n=>'brightness('+n+'%)',0,200,120)],['Contrast…',()=>adjust('Contrast',n=>'contrast('+n+'%)',0,300,130)],['Saturation…',()=>adjust('Saturation',n=>'saturate('+n+'%)',0,300,150)],['Hue…',()=>adjust('Hue',n=>'hue-rotate('+n+'deg)',-180,180,90)],['Black and white',()=>effect('Black and white','grayscale(1)')],['Invert colors',()=>effect('Invert colors','invert(1)')]],
+ Adjustments:[['Brightness…',()=>adjust('Brightness',n=>'brightness('+n+'%)',0,200,120)],['Contrast…',()=>adjust('Contrast',n=>'contrast('+n+'%)',0,300,130)],['Saturation…',()=>adjust('Saturation',n=>'saturate('+n+'%)',0,300,150)],['Hue…',()=>adjust('Hue',n=>'hue-rotate('+n+'deg)',-180,180,90)],['Black and white',()=>effect('Black and white','grayscale(1)')],['Invert colors',invert]],
  Effects:[['Gaussian blur…',()=>adjust('Gaussian blur',n=>'blur('+n+'px)',1,50,5)],['Sepia',()=>effect('Sepia','sepia(1)')],['Soft glow',()=>effect('Soft glow','blur(2px) brightness(1.1) saturate(1.3)')]],
  Help:[['How to use Pigment',()=>ask('Pigment shortcuts','<p>Hover over a tool to see its shortcut. Right-click to use the secondary color. X swaps colors, D resets them.</p><p>Drag to select pixels, then use Move, Crop or Delete. Double-click an active layer to rename it.</p><p>Scroll to zoom. Hold Space to pan. Press 0 to fit.</p><p>Save a .pigment project to keep layers. Export combines visible layers. Files stay on this device.</p>')],['Crease history',versions]]
 }
