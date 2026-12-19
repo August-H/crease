@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,7 @@ type TaskPlan struct {
 }
 
 type TaskCheck struct {
+	RunID     string   `json:"run_id,omitempty"`
 	Name      string   `json:"name"`
 	Candidate string   `json:"candidate"`
 	Command   []string `json:"command"`
@@ -158,7 +160,11 @@ func (w *Workspace) TaskPlan(id string) (TaskPlan, error) {
 	return p, err
 }
 
-func (w *Workspace) SaveTaskCheck(c TaskCheck) error {
+// StartTaskCheck supersedes any previous run before releasing the workspace.
+func (w *Workspace) StartTaskCheck(c *TaskCheck) error {
+	c.RunID = rand.Text()
+	c.Status = "running"
+	c.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	b, err := json.Marshal(c)
 	if err != nil {
 		return err
@@ -166,6 +172,40 @@ func (w *Workspace) SaveTaskCheck(c TaskCheck) error {
 	_, err = w.DB.Exec("INSERT INTO task_checks(candidate,name,data) VALUES(?,?,?) ON CONFLICT(candidate,name) DO UPDATE SET data=excluded.data", c.Candidate, c.Name, b)
 	return err
 }
+
+// FinishTaskCheck compares the complete running record, including its random
+// run ID. An older process cannot publish over a newer run of the same name.
+func (w *Workspace) FinishTaskCheck(c *TaskCheck, passed bool) error {
+	if c.RunID == "" || c.Status != "running" {
+		return errors.New("expected a running task check")
+	}
+	running, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	c.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	c.Status = "failed"
+	if passed {
+		c.Status = "passed"
+	}
+	result, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	res, err := w.DB.Exec("UPDATE task_checks SET data=? WHERE candidate=? AND name=? AND data=?", result, c.Candidate, c.Name, running)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("check %q was superseded; result discarded", c.Name)
+	}
+	return nil
+}
+
 func (w *Workspace) TaskChecks(id string) ([]TaskCheck, error) {
 	return records[TaskCheck](w.DB, "SELECT data FROM task_checks WHERE candidate=? ORDER BY name", id)
 }

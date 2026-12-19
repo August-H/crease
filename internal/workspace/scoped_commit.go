@@ -178,6 +178,7 @@ func (w *Workspace) scanScope(base objectstore.Snapshot, paths []string, opts sc
 // second parent. The author and message can be supplied after review.
 type CommitGuard struct {
 	Tree, Plan string
+	Hunks      []string
 }
 
 func CommitPlanID(branch string, parents []string, tree string) string {

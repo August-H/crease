@@ -260,6 +260,9 @@ func Find(dir string) (*Workspace, error) {
 		abs = parent
 	}
 }
+
+var ErrBusy = errors.New("another Crease command is using this workspace")
+
 func open(root string) (*Workspace, error) {
 	meta := filepath.Join(root, ".crease")
 	f, e := os.OpenFile(filepath.Join(meta, "lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -268,7 +271,7 @@ func open(root string) (*Workspace, error) {
 	}
 	if e = lockFile(f); e != nil {
 		f.Close()
-		return nil, errors.New("another Crease command is using this workspace")
+		return nil, ErrBusy
 	}
 	db, e := metadata.Open(filepath.Join(meta, "state.db"), schema)
 	if e != nil {
@@ -831,7 +834,9 @@ func (w *Workspace) commit(message, author string, parents, paths []string, guar
 	}
 	var snapshot objectstore.Snapshot
 	var removed []string
-	if paths == nil {
+	if guard.Hunks != nil {
+		_, snapshot, _, e = w.hunkSnapshot(head, paths, guard.Hunks, true)
+	} else if paths == nil {
 		snapshot, e = w.Snapshot()
 	} else {
 		snapshot, removed, e = w.scopedSnapshot(head, paths, true)
