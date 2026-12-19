@@ -36,9 +36,6 @@ func (a *app) task(w *workspace.Workspace, args []string) error {
 		return errors.New("usage: crease " + taskUsage)
 	}
 	op, args := args[0], args[1:]
-	if op == "check" {
-		return a.taskCheck(w, args)
-	}
 	f := a.flags("task " + op)
 	asJSON := f.Bool("json", false, "write structured results")
 	var dir, title, owner, after, expected, summary string
