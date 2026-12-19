@@ -37,7 +37,7 @@ var usages = map[string]string{
 	"restore":    "restore [REF] [--force]",
 	"merge":      "merge [--dry-run [--json]] [--expect-branch NAME] [--expect-head ID|unborn] REF | --continue | --abort",
 	"rev-parse":  "rev-parse [--short] HEAD|REF | --show-toplevel | --is-inside-work-tree",
-	"fsck":       "fsck\n\nVerify commits, trees, and cached blobs reachable from all local branches offline.\nUnfetched historical and unselected sparse blobs are reported as deferred without network access.",
+	"fsck":       "fsck [--json]\n\nVerify all local branches offline, plus task bases, submissions, candidates and checkpoints.\nUnfetched historical and unselected sparse blobs are reported as deferred without network access.",
 }
 
 func (a *app) printHelp(command string) error {

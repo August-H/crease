@@ -58,7 +58,7 @@ Local commands:
   recover                          Finish an interrupted workspace update
   sparse [set PATH...|clear]        Select materialized paths, or restore all
   config user.name|user.email NAME Set repository-local authorship
-  fsck                             Verify all local branches offline; report deferred blobs
+  fsck [--json]                    Verify all local branches offline, including local work records
   monitor start|stop|status|run    Manage the optional local filesystem monitor
   key init|use|show|share|copy      Create, select, or share your SSH public key
 
@@ -993,17 +993,25 @@ func (a *app) access(w *workspace.Workspace, args []string) error {
 }
 
 type fsckResult struct {
-	Verified int
-	Deferred int
+	Verified int `json:"verified"`
+	Deferred int `json:"deferred"`
 }
 
 func (a *app) fsck(w *workspace.Workspace, args []string) error {
-	if len(args) != 0 {
-		return errors.New("usage: crease fsck")
+	f := a.flags("fsck")
+	asJSON := f.Bool("json", false, "report verified and deferred object counts")
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("usage: crease fsck [--json]")
 	}
 	res, err := fsckWorkspace(w, w.Store.Verify)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return writeJSON(a.out, res)
 	}
 	fmt.Fprintf(a.out, "Verified %d cached objects; %d historical blobs deferred\n", res.Verified, res.Deferred)
 	return nil
@@ -1040,7 +1048,16 @@ func localBranchRoots(w *workspace.Workspace) ([]syncer.InventoryRoot, error) {
 	if _, err := w.Head(); err != nil {
 		return nil, err
 	}
-	rows, err := w.DB.Query(`SELECT name, head FROM branches ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, name`, w.Branch())
+	// A local revision can outlive the branch it came from. Keep saved
+	// checkpoints, pending submissions and reviewed candidates in the
+	// offline inventory. Ordinary branches win diagnostic attribution.
+	rows, err := w.DB.Query(`SELECT name,head FROM (
+		SELECT name,head,CASE WHEN name=? THEN 0 ELSE 1 END AS priority FROM branches
+		UNION ALL SELECT 'checkpoint/'||id,snapshot,2 FROM checkpoints
+		UNION ALL SELECT 'task/'||name,json_extract(CAST(data AS TEXT),'$.head'),3 FROM tasks
+		UNION ALL SELECT 'task-base/'||name,json_extract(CAST(data AS TEXT),'$.base'),4 FROM tasks
+		UNION ALL SELECT 'candidate/'||candidate,candidate,5 FROM task_plans
+	) ORDER BY priority,name`, w.Branch())
 	if err != nil {
 		return nil, err
 	}
