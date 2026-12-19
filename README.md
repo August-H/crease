@@ -1,40 +1,77 @@
 # Crease
 
-Self-hosted version control for people and coding agents. One Go binary includes the CLI, SSH server, key-based access, pull requests, and a merge queue. No web UI, accounts, or external database.
+Crease is a self-hosted version control system for people and coding agents. Give workers isolated checkouts, review exactly what each one wants to commit, then test and land their combined changes in one operation.
 
-Crease uses its own SHA-256 objects and SSH protocol. Git clients cannot connect. The [CLI](docs/CLI.md) uses familiar Git syntax with no staging area. `add` tracks files. A plain `commit` snapshots all tracked changes, or use `commit -m MESSAGE -- PATH...` to limit the scope.
+One Go binary includes the CLI, an [MCP server](docs/MCP.md) for local agents, and an optional SSH server with access controls, pull requests, protected branches and a merge queue. You can [bring work in from Git and export a review branch](docs/GIT.md) without switching your Git checkout.
 
 ## Build
 
-Requires Go 1.26+ on Linux or macOS (embedded pure-Go SQLite, no C toolchain needed):
+Use Go 1.26 or later. Crease embeds SQLite and needs no C toolchain.
 
 ```sh
-go build -o bin/crease ./cmd/crease
+make build
 ./bin/crease help
+make agent-test
 ```
 
-Put `bin/crease` on your `PATH`. Run `make release` to cross-compile Linux/macOS binaries into `bin/releases/`.
+`make agent-test` runs a [disposable ten-worker exercise](docs/PERFORMANCE.md#parallel-review-exercise) with Git and Python 3. It checks stale reviews, private edits, candidate checks, line attribution and Git ancestry. Put `bin/crease` on your `PATH` for the examples below.
 
-## Working with agents
+## Work with agents
 
-Give each agent a new directory and branch. Your current edits stay in your checkout. This example uses `jq` and starts from a commit that tracks `README.md`.
+Start with a committed Crease workspace. For an existing local Git project, run these commands beside its checkout.
 
 ```sh
-crease worktree add -b agent/docs ../docs-worker
-# After the agent edits README.md in ../docs-worker
-proposal=$(crease -C ../docs-worker commit --dry-run --patch --json -- README.md)
-printf '%s\n' "$proposal" | jq -r .patch
-# After review
-plan=$(printf '%s\n' "$proposal" | jq -er 'select(.committable) | .plan')
-crease -C ../docs-worker commit --expect-plan "$plan" -m "Clarify setup" -- README.md
-tip=$(crease -C ../docs-worker rev-parse HEAD)
-crease worktree collect ../docs-worker --expect-head "$tip" --json
-crease merge --dry-run --json "$tip"
+crease init review
+cd review
+crease git import ../project -b upstream
+crease switch upstream
+crease context --json
 ```
 
-The plan pins the branch, parents and exact file tree. A stale plan fails before publication. Collection brings back commits for review without switching branches or changing your files. Preview and apply the merge once tracked edits are clean. See [the agent workflow](docs/CLI.md#agent-workflow) for pinned merges, local checkpoints and the JSON contract.
+Assign one directory to each worker. Crease checks for overlapping assignments and keeps the coordinator's uncommitted edits out of the workers.
 
-## Quick start
+```sh
+crease task start parser --dir ../parser --require unit -- src/parser
+crease task start tests --dir ../tests --require unit -- tests
+```
+
+The workers edit and commit in their own directories. In Crease, `add` tracks files. A plain `commit` includes all tracked changes. Workers can [preview and pin a path or hunk selection](docs/HUNKS.md) to leave unrelated edits in place.
+
+Back in the coordinator, set `parser_tip` and `tests_tip` to the full commit IDs reported by the workers. The following example uses `jq`.
+
+```sh
+crease task submit parser --expect-head "$parser_tip" || exit 1
+crease task submit tests --expect-head "$tests_tip" || exit 1
+proposal=$(crease task plan parser tests --patch --json) || exit 1
+printf '%s\n' "$proposal" | jq '.conflicts, .changes'
+printf '%s\n' "$proposal" | jq -r '.patch // empty'
+```
+
+After review, use the same proposal. Choose a trusted test command for your project. Checks run in a temporary checkout with your account's privileges.
+
+```sh
+candidate=$(printf '%s\n' "$proposal" | jq -er '.candidate | select(length > 0)') || exit 1
+crease task check "$candidate" --name unit -- go test ./... &&
+  crease task land "$candidate" &&
+  crease git export ../project --ref "$candidate" -b review/parser
+```
+
+Landing verifies the target, submissions and check results again. Git export creates a local branch for review. No push is implicit.
+
+| When you need to… | Start with |
+| --- | --- |
+| Resume work in an unfamiliar checkout | [`crease context --json -- src`](docs/CONTEXT.md) |
+| Connect an agent over stdio | [`crease mcp`](docs/MCP.md) |
+| Split a shared file into reviewable edits | [`crease hunks -- FILE`](docs/HUNKS.md) |
+| Coordinate tasks, dependencies and checks | [`crease task`](docs/TASKS.md) |
+| Find who changed a line or trace its earlier versions | [`crease blame -L 20,30 -- FILE`](docs/BLAME.md) |
+| Take or undo one change | [`crease cherry-pick` and `crease revert`](docs/REPLAY.md) |
+| Save local work before an experiment | [`crease checkpoint save`](docs/CLI.md#save-and-recover-local-work) |
+| Pin a push, pull or review to a commit | [Remote transfers](docs/SYNC.md) and [pull requests](docs/REVIEW.md) |
+
+## Host a Crease server
+
+Crease uses its own object format and SSH protocol. Use the Crease CLI to connect to a server and the local Git bridge to exchange history with Git.
 
 Generate a key, copy the `.pub` file and binary to your server, and start it (see also [deploy/DOCKER.md](deploy/DOCKER.md) and [deploy/crease.service](deploy/crease.service)):
 
@@ -89,7 +126,7 @@ crease pr approve 1
 crease pr merge 1 --wait
 ```
 
-Admins can require CI checks before queued merges (`crease policy checks set tests lint`) and report results against the job's candidate commit (`crease check JOB --name tests --head "$CANDIDATE" --status success`).
+Admins can restrict direct pushes with `crease policy protect set main` and require CI checks with `crease policy checks set tests lint`. [Report check results](docs/REVIEW.md#enforce-review-and-ci) against the exact candidate commit.
 
 ## Backups and limits
 
@@ -99,7 +136,7 @@ Current limits:
 
 - 8 MiB max file/object size, 50,000 branches per repo, single server process (64 concurrent SSH connections, one merge worker).
 - Linux/macOS regular files and executable bits only (no symlinks or submodules).
-- No web UI, Git import/export, history rewriting, signed commits, branch protection, garbage collection, or HA.
+- No web UI, history rewriting, signed commits, garbage collection or high availability. The [Git bridge](docs/GIT.md#fidelity-and-limits) supports a subset of Git history.
 - `pull` only fast-forwards; `merge` resolves conflicts manually without writing conflict markers.
 - Experimental v1 format; back up before upgrading.
 
@@ -109,6 +146,7 @@ Current limits:
 make test    # race tests
 make check   # go vet, gofmt, race tests
 make stress  # Crease vs Git stress suite
+make release # Linux and macOS binaries in bin/releases
 ```
 
 ### CI and local reproduction
