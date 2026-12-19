@@ -23,10 +23,11 @@ func (a *app) branch(w *workspace.Workspace, args []string) error {
 		}
 		return a.createBranch(w, args[1], start, true)
 	}
-	if len(args) == 1 && args[0] == "list" {
-		args = nil
+	if len(args) > 0 && args[0] == "list" && (len(args) == 1 || (len(args) == 2 && args[1] == "--json")) {
+		args = args[1:]
 	}
 	f := a.flags("branch")
+	asJSON := f.Bool("json", false, "list local branches and cached remote references")
 	verbose := f.Bool("v", false, "show commit IDs and subjects")
 	f.BoolVar(verbose, "verbose", false, "show commit IDs and subjects")
 	list := f.Bool("list", false, "list branches")
@@ -37,6 +38,12 @@ func (a *app) branch(w *workspace.Workspace, args []string) error {
 	f.BoolVar(move, "move", false, "rename a branch")
 	if err := parse(f, args); err != nil {
 		return err
+	}
+	if *asJSON {
+		if *verbose || *remove || *force || *move || f.NArg() != 0 {
+			return errors.New("usage: crease branch [--list] --json")
+		}
+		return a.branchJSON(w)
 	}
 	operations := 0
 	for _, active := range []bool{*remove || *force, *move, *list} {

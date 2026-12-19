@@ -89,6 +89,21 @@ func Text(base, left, right []byte) ([]byte, error) {
 }
 
 func Snapshots(store objectstore.Store, base, left, right objectstore.Snapshot) (objectstore.Snapshot, error) {
+	return mergeSnapshots(store, base, left, right, store.Put)
+}
+
+// PreviewSnapshots validates and hashes synthesized merge results without
+// publishing them. The returned snapshot can be inspected, not checked out.
+func PreviewSnapshots(store objectstore.Store, base, left, right objectstore.Snapshot) (objectstore.Snapshot, error) {
+	return mergeSnapshots(store, base, left, right, func(o model.Object) (string, error) {
+		if err := o.Validate(); err != nil {
+			return "", err
+		}
+		return o.ID(), nil
+	})
+}
+
+func mergeSnapshots(store objectstore.Store, base, left, right objectstore.Snapshot, save func(model.Object) (string, error)) (objectstore.Snapshot, error) {
 	out := objectstore.Snapshot{}
 	paths := map[string]bool{}
 	for p := range base {
@@ -153,7 +168,7 @@ func Snapshots(store objectstore.Store, base, left, right objectstore.Snapshot) 
 			conflicts = append(conflicts, p)
 			continue
 		}
-		id, e := store.Put(modelBlob(data))
+		id, e := save(modelBlob(data))
 		if e != nil {
 			return nil, e
 		}

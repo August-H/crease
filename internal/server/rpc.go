@@ -83,7 +83,7 @@ func (s *Server) Handle(actor string, q protocol.Request) (protocol.Response, er
 		return out, errors.New("request exceeds limits")
 	}
 	if q.Op == "capabilities" {
-		out.Capabilities = []string{"binary-stream-v1", "history-frontiers-v1", "graph-proofs-v1", "clone-stream-v1"}
+		out.Capabilities = []string{"binary-stream-v1", "history-frontiers-v1", "graph-proofs-v1", "clone-stream-v1", protocol.ReviewCapability}
 		return out, nil
 	}
 	if q.Op == "create" {
@@ -114,9 +114,9 @@ func (s *Server) Handle(actor string, q protocol.Request) (protocol.Response, er
 	}
 	required := 1
 	switch q.Op {
-	case "put", "push", "pr_create", "pr_approve", "pr_comment", "pr_merge":
+	case "put", "push", "pr_create", "pr_approve", "pr_comment", "pr_merge", "pr_close":
 		required = 2
-	case "access_grant", "access_revoke", "policy_set", "check_report":
+	case "access_grant", "access_revoke", "policy_set", "protect_set", "check_report":
 		required = 3
 	}
 	repo, e := s.permission(actor, q.Repo, required)
@@ -138,7 +138,7 @@ func (s *Server) Handle(actor string, q protocol.Request) (protocol.Response, er
 				out.IDs = append(out.IDs, id)
 			}
 		}
-	case "policy_get", "policy_set", "check_report", "check_list":
+	case "protect_get", "protect_set", "policy_get", "policy_set", "check_report", "check_list":
 		return s.checks(repo, actor, q)
 	case "refs":
 		out.Refs, e = s.refs(repo)
@@ -226,7 +226,7 @@ func (s *Server) Handle(actor string, q protocol.Request) (protocol.Response, er
 			return out, err
 		}
 		e = tx.Commit()
-	case "pr_create", "pr_list", "pr_get", "pr_diff", "pr_approve", "pr_comment", "pr_merge", "job_get":
+	case "pr_create", "pr_list", "pr_get", "pr_inspect", "pr_close", "pr_diff", "pr_approve", "pr_comment", "pr_merge", "job_get":
 		return s.review(repo, actor, q)
 	default:
 		e = errors.New("unsupported operation")
@@ -287,6 +287,18 @@ func (s *Server) push(repo, actor string, q protocol.Request) error {
 	if current != old {
 		return errors.New("remote branch changed concurrently; retry after fetching")
 	}
+	// Enforce the policy in the same transaction as ref publication, even
+	// when an administrator enabled protection while the upload was in flight.
+	if current == q.Head {
+		return nil
+	}
+	var protected bool
+	if e = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM protected_branches WHERE repo=? AND name=?)`, repo, q.Branch).Scan(&protected); e != nil {
+		return e
+	}
+	if protected {
+		return fmt.Errorf("branch %q is protected; open a pull request to update it", q.Branch)
+	}
 	if e = persistProofs(tx, repo, proofs); e != nil {
 		return e
 	}
@@ -315,8 +327,16 @@ func limit(q protocol.Request) int {
 	return q.Limit
 }
 func (s *Server) getPR(repo string, id int64) (protocol.PR, error) {
+	return readPR(s.DB, repo, id)
+}
+
+type rowQuerier interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func readPR(db rowQuerier, repo string, id int64) (protocol.PR, error) {
 	var p protocol.PR
-	e := s.DB.QueryRow(`SELECT id,title,body,source,target,head,base,state,author,created FROM prs WHERE repo=? AND id=?`, repo, id).Scan(&p.ID, &p.Title, &p.Body, &p.Source, &p.Target, &p.Head, &p.Base, &p.State, &p.Author, &p.Created)
+	e := db.QueryRow(`SELECT id,title,body,source,target,head,base,state,author,created FROM prs WHERE repo=? AND id=?`, repo, id).Scan(&p.ID, &p.Title, &p.Body, &p.Source, &p.Target, &p.Head, &p.Base, &p.State, &p.Author, &p.Created)
 	if e == sql.ErrNoRows {
 		return p, errors.New("pull request not found")
 	}

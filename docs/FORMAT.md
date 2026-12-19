@@ -36,6 +36,20 @@ SQLite databases use schema version 1, WAL journaling, FULL synchronization, for
 
 Schema definitions are identified by SHA-256 in `schema_definitions` and applied once per definition. Workspace tracking insert/delete triggers advance a generation counter in the same transaction. That counter invalidates cached tracked-path lists, including after writes by an older client.
 
+## Local review and recovery
+
+A commit preview computes the normal tree IDs without publishing objects. The plan ID binds the branch, tree and ordered parents. Commit verifies the plan against the same snapshot it publishes under the workspace lock. This check does not reserve files or prevent later edits.
+
+The additive SQLite `checkpoints` table maps a local integer ID to metadata, a snapshot commit and tracking exceptions. Snapshot objects are flushed before row publication. Restores include the checkpoint ID in the checkout journal and restore tracking without moving a branch. Pending merge metadata can include the original conflict paths. Complete interrupted operations with the same or a newer binary before changing versions.
+
+Each hunk ID binds the current branch, HEAD, repository path, complete working blob, mode and edit patch. A hunk commit synthesizes a new file from the selected edits and committed mode. The working file and unselected edits stay in place.
+
+An isolated worktree is a separate repository with `worktree.base` and `worktree.branch` in its local configuration. Collection copies missing reachable objects past the shared base and flushes them before publishing the review ref and movement in one SQLite transaction. No shared pack directory or new SSH operation is required.
+
+A coordinator stores the current assignment in `tasks` and appends each transition to `task_events` in the same transaction. The local `task_plans` table keys a batch by its final candidate commit. Two-parent commits preserve the previous tip and worker submission in order. Each submission carries its handoff time, so a changed handoff invalidates the previous plan. The `task_checks` table retains the newest attempt per candidate and check name. Recording a result requires the same running attempt that started it.
+
+The landing journal carries a `landing` flag and identifies the plan by its target commit. Crease rechecks the branch, original tip, exact submissions and checks. It publishes the branch, tracking, task states, events and branch movement in one database transaction. Recovery recognizes an already published batch. Offline `fsck` walks checkpoint snapshots, task bases and submissions, saved candidates and local branches, deduplicating shared objects.
+
 ## Disposable local indexes
 
 These indexes are hints, written by atomic replacement without durability flushes. Missing, corrupt, stale, or unsupported indexes cause reconstruction from authoritative data. Object and reference publication never relies on a cache write succeeding.
@@ -105,6 +119,8 @@ Clones retrieve commits and trees for one requested branch. Historical blobs are
 Clients record fetched commit frontiers only after a successful, durable transfer. Metadata and full-history completeness are recorded separately. Later history streams stop at up to 128 matching frontiers. Changing the configured remote clears these records and remote refs. For pushes, `common` accepts up to 128 candidate commit IDs and returns only those with this repository's persisted server proofs. The client stops inventory at those commits and skips unchanged subtrees from their snapshots. New closure proofs publish transactionally with branch updates or merge candidates, after object durability. The first validation of an older repository without proofs walks its graph to establish them.
 
 Pull requests have stable numeric IDs and recorded source revisions. Approvals bind to exact source commit IDs. Comments bind to the revision supplied by the commenter. Creation and merge requests carry idempotency tokens, persisted by the CLI until the response succeeds.
+
+The `review-context-v1` capability adds guarded creation and comments, detailed review status, closing requests and branch protection. Direct updates to protected branches fail. Closure cancels unfinished merge jobs. Protection rules are exact branch names stored per repository.
 
 Merge jobs capture the source revision. Candidate commits preserve the target and source as ordered parents. Required CI reports bind to the job ID and exact candidate ID. The publication transaction rechecks the source, target, approvals, current permissions, and required reports. Target changes replace candidates, so reports for an earlier candidate cannot authorize a later one.
 

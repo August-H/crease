@@ -2,11 +2,82 @@
 
 Crease uses familiar Git commands and terminal layouts for the supported operations below. It retains its own storage, SSH protocol, and commit behavior. Standard Git clients cannot use a Crease server.
 
+## Choose a workflow
+
+- Begin a session with [context](CONTEXT.md) or connect through [MCP](MCP.md). Run `crease help COMMAND` for exact arguments.
+- [Import an existing Git branch](GIT.md), then [assign isolated tasks](TASKS.md), submit committed changes and check the combined candidate. Use `@NAME` as a revision to inspect a submitted task.
+- [Select individual edits](HUNKS.md), [trace source lines](BLAME.md) or [apply and undo commits](REPLAY.md).
+- [Pin remote transfers](SYNC.md) and [review published revisions](REVIEW.md) over SSH.
+
 ## Commit behavior
 
-`crease add` tracks files. `crease commit` includes every tracked change and deletion at commit time. There is no staging area, and editing a file after `add` includes those later edits in the commit. `commit -a` is accepted and has the same behavior as a normal Crease commit.
+`crease add` tracks files. By default, `crease commit` includes every tracked change and deletion at commit time. Use `crease commit -m MESSAGE -- PATH...` to select tracked files or directories. There is no staging area, and editing a file after `add` includes those later edits in the commit. `commit -a` is accepted and has the same behavior as a normal Crease commit.
 
 Long status groups tracked changes under `Changes to be committed` and explains this behavior. Short status shows `A `, `M `, or `D ` for tracked changes and `??` for untracked files. The first column means the change is eligible for the next Crease commit. It does not represent a saved staging snapshot.
+
+## Agent workflow
+
+Run `crease version --json` anywhere to discover the JSON schema version and command usage. Run `crease status --json` before editing. It shows the full HEAD, branch, cached upstream divergence, sparse selection, pending merge, changes and totals. A workspace lock serializes Crease commands. Editors can still change files between commands.
+
+### Review and commit a subset
+
+This example uses `jq` for JSON extraction. From a repository with edits under `src`, review the proposed changes, run tests, then publish the same snapshot.
+
+```sh
+proposal=$(crease commit --dry-run --patch --json -- src) || exit 1
+printf '%s\n' "$proposal" | jq -r .patch
+# After review, using the same proposal
+plan=$(printf '%s\n' "$proposal" | jq -er 'select(.committable) | .plan') || exit 1
+crease commit --json --expect-plan "$plan" -m "Handle empty input" -- src
+```
+
+Paths after `--` are literal and relative to the command directory. Track new files with `add` first. Each commit selector must match a visible tracked path or a deletion. An empty scope, unmatched path, `-a` with paths, or partial merge resolution fails. Unrelated additions, edits, untracks and deletions stay pending. For mixed edits in one file, list IDs with `crease hunks --json -- FILE` and repeat `--hunk ID` on both preview and commit.
+
+A preview returns the exact `tree`, ordered `parents`, `branch`, `head`, `changes`, `committable` and an opaque `plan` ID. The default preview stores no new objects. Optional `--patch` adds the unified diff for that snapshot, may fetch missing historical contents and uses the 4 MiB diff output limit. Omit `--json` for non-UTF-8 patches. `--expect-plan` compares branch, parents and tree with the snapshot about to be published. The author and message can be chosen after review. A mismatch leaves refs and tracking unchanged and may cache unreferenced objects. Review a fresh proposal before retrying. For narrower checks, `--expect-branch NAME`, `--expect-head ID|unborn` and `--expect-tree ID` are independent. Success returns `id`, `tree`, `parents` and `branch`.
+
+### Isolate, collect and merge
+
+```sh
+base=$(crease rev-parse HEAD) || exit 1
+crease worktree add -b agent/parser ../parser "$base"
+crease worktree add -b agent/tests ../tests "$base"
+# Workers edit, test and commit independently. Review one worker's reported tip.
+tip=$(crease -C ../parser rev-parse HEAD) || exit 1
+crease worktree collect ../parser --expect-head "$tip" --json
+crease diff "$base" "$tip"
+review=$(crease merge --dry-run --json "$tip") || exit 1
+printf '%s\n' "$review" | jq .
+# After review, accept a clean plan using its original branch and both full IDs
+printf '%s\n' "$review" | jq -e '.strategy == "merge" or .strategy == "fast-forward"' >/dev/null || exit 1
+crease merge --expect-branch "$(printf '%s\n' "$review" | jq -r .branch)" \
+  --expect-head "$(printf '%s\n' "$review" | jq -r .head)" "$tip"
+```
+
+- **Add** requires a committed start point, a new branch name and a new directory outside the source. The child has independent locks, objects and metadata. It inherits author settings and sparse paths. It receives cached history reachable from the base and may fetch missing selected contents before creation. Other branches, remote settings, checkpoints and uncommitted files stay behind. Each copy costs disk space. A failed write can leave the new directory for inspection or recovery.
+- **Collect** imports committed history on the original worker branch. It leaves the worker directory and both working trees in place. A repeated collection of the same tip is safe. To advance a review branch, pass `--expect-previous OLD_ID` as well as `--expect-head NEW_ID`. Only fast-forwards are allowed. Both operations return `path`, `branch`, `base` and `head` with `--json`. Retain worker directories while they hold any unsaved work.
+- **Merge** requires a clean tracked checkout. Preview returns `branch`, `head`, `other`, `base`, `changes`, `conflicts` and a strategy of `up-to-date`, `fast-forward`, `merge` or `conflict`. Conflicts are a successful prediction. Checkout blockers such as an untracked collision fail the preview. Three-way previews may cache missing input blobs. A fast-forward can still require a download when applied.
+- **Resolve** a conflicting merge by inspecting `status --json` and reading either side with `show HEAD:PATH` and `show OTHER_ID:PATH`. The real merge returns nonzero, applies clean changes and keeps this branch's contents on conflicts. Edit and use `merge --continue` or a guarded full commit. `merge --abort` discards the resolution. Conflict paths describe the original conflict set even after manual edits.
+
+### Save and recover local work
+
+`crease checkpoint save -m "before refactor" --json` saves tracked bytes, modes, deletions and tracking state without moving HEAD. `checkpoint list --json` lists local snapshots newest first. `checkpoint restore ID` requires the original branch, HEAD and sparse selection, with no pending merge. Use `--force` only to discard current tracked edits. Paths first tracked after the save become untracked and keep their current bytes. Untracked contents are never backed up. Checkpoints are retained locally and do not travel with pushes or worktrees. If interrupted during checkout, use `crease recover`.
+
+To recover a deleted branch tip, inspect `crease reflog --json -n 20 [BRANCH]`, verify an entry with `crease show --json ID`, then run `crease branch recovered ID`. The log contains recorded local movements, including commits, checkouts and collections. Simple branch creation and deletion do not add entries. Renaming a branch renames its existing entries.
+
+### JSON schema 1
+
+Each successful JSON command emits one object on stdout. Check exit status before parsing and keep stderr separate. `diff --json --exit-code` also returns the result with exit 1 when differences exist. Object and plan IDs are full lowercase hex. An empty HEAD is `""`, and its guard value is `unborn`. Paths are repository-relative with forward slashes.
+
+| Query | Result |
+| --- | --- |
+| `status --json` | `branch`, `head`, `clean`, `sparse`, `changes` with `path` and `code` (`A`, `M`, `D`, `?`), `totals`, nullable `merge` and `upstream`. An untrack can yield both `D` and `?`. Unknown divergence counts and older pending merges' unavailable conflict paths are null. |
+| `diff --json [REF [REF]] [-- PATH...]` | `base`, `head` (null for working files) and sorted `changes`. Each change in diffs, show and previews has `path`, `code`, `before` and `after`. Each side is null or an object with `id` and `mode` (`file` or `exec`). No blob download. |
+| `log --json -n 10 [REF]` | First-parent `commits` and `next`, the first omitted revision or null. Pass it as REF to continue. Large messages can shorten a page. |
+| `show --json [REF]` | Full log entry (`id`, `tree`, `parents`, `author`, `time`, `message`) plus changes from the first parent. `show REF:PATH` instead writes raw file bytes and can fetch one deferred blob. |
+| `branch --json` | `current`, local `branches` with nullable upstream names, and cached `remote` references named `origin/BRANCH`. |
+| `reflog --json` | Newest-first `entries` with `id`, `branch`, `old`, `head` and `time`. Default 20, maximum 10,000. |
+| `fsck --json` | Counts of `verified` cached objects and `deferred` blobs reachable from local branches, checkpoints, task bases, submissions and candidates. |
+| `checkpoint save/list/restore --json` | `id`, `branch`, `head`, `sparse`, `time` and `message`. List wraps these records in `checkpoints`. |
 
 ## Common commands
 

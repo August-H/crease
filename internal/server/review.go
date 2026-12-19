@@ -22,6 +22,12 @@ func (s *Server) review(repo, actor string, q protocol.Request) (protocol.Respon
 		e := s.DB.QueryRow(`SELECT id FROM prs WHERE repo=? AND author=? AND token=?`, repo, actor, q.Token).Scan(&id)
 		if e == nil {
 			p, e := s.getPR(repo, id)
+			if e == nil && (p.Source != q.Source || p.Target != q.Target || p.Title != q.Title || p.Body != q.Body) {
+				return out, errors.New("idempotency token belongs to another pull request")
+			}
+			if e == nil && q.Head != "" && q.Head != p.Head {
+				return out, errors.New("pull request changed since creation")
+			}
 			out.PR = &p
 			return out, e
 		}
@@ -31,6 +37,9 @@ func (s *Server) review(repo, actor string, q protocol.Request) (protocol.Respon
 		head, e := s.ref(repo, q.Source)
 		if e != nil || head == "" {
 			return out, errors.New("source branch has no published commit")
+		}
+		if q.Head != "" && q.Head != head {
+			return out, errors.New("published source changed; review the latest head")
 		}
 		target, e := s.ref(repo, q.Target)
 		if e != nil || target == "" {
@@ -45,6 +54,15 @@ func (s *Server) review(repo, actor string, q protocol.Request) (protocol.Respon
 			return out, e
 		}
 		defer tx.Rollback()
+		// Merge-base discovery can be expensive. Revalidate both inputs at
+		// publication so no push can slip between the read and creation.
+		var current bool
+		if e = tx.QueryRow(`SELECT COUNT(*)=2 FROM refs WHERE repo=? AND ((name=? AND head=?) OR (name=? AND head=?))`, repo, q.Source, head, q.Target, target).Scan(&current); e != nil {
+			return out, e
+		}
+		if !current {
+			return out, errors.New("source or target changed while opening pull request")
+		}
 		result, e := tx.Exec(`INSERT INTO prs(repo,title,body,source,target,head,base,state,author,created,token) VALUES (?,?,?,?,?,?,?,'open',?,?,?)`, repo, q.Title, q.Body, q.Source, q.Target, head, base, actor, now(), q.Token)
 		if e != nil {
 			return out, e
@@ -56,12 +74,12 @@ func (s *Server) review(repo, actor string, q protocol.Request) (protocol.Respon
 		if _, e = tx.Exec(`INSERT INTO revisions VALUES (?,?,?)`, id, head, base); e != nil {
 			return out, e
 		}
-		if e = tx.Commit(); e != nil {
+		p, e := readPR(tx, repo, id)
+		if e != nil {
 			return out, e
 		}
-		p, e := s.getPR(repo, id)
 		out.PR = &p
-		return out, e
+		return out, tx.Commit()
 	}
 	if q.Op == "pr_list" {
 		rows, e := s.DB.Query(`SELECT id,title,'',source,target,head,base,state,author,created FROM prs WHERE repo=? AND id>? ORDER BY id LIMIT ?`, repo, q.Cursor, limit(q))
@@ -84,103 +102,29 @@ func (s *Server) review(repo, actor string, q protocol.Request) (protocol.Respon
 		out.Job = &j
 		return out, e
 	}
+	if q.Op != "pr_diff" {
+		return s.reviewRevision(repo, actor, q)
+	}
 	p, e := s.getPR(repo, q.ID)
 	if e != nil {
 		return out, e
 	}
 	out.PR = &p
-	switch q.Op {
-	case "pr_get":
-		rows, err := s.DB.Query(`SELECT id,actor,head,body,created FROM comments WHERE pr=? AND id>? ORDER BY id LIMIT ?`, p.ID, q.Cursor, limit(q))
+	e = s.DB.QueryRow(`SELECT text FROM diffs WHERE base=? AND head=?`, p.Base, p.Head).Scan(&out.Text)
+	if e == sql.ErrNoRows {
+		store := s.Store(repo)
+		a, err := store.Snapshot(p.Base)
 		if err != nil {
 			return out, err
 		}
-		defer rows.Close()
-		size := 0
-		for rows.Next() {
-			var c protocol.Comment
-			if err = rows.Scan(&c.ID, &c.Author, &c.Head, &c.Body, &c.Created); err != nil {
-				return out, err
-			}
-			if size+len(c.Body) > 1<<20 {
-				break
-			}
-			size += len(c.Body)
-			out.Comments = append(out.Comments, c)
+		b, err := store.Snapshot(p.Head)
+		if err != nil {
+			return out, err
 		}
-		e = rows.Err()
-	case "pr_diff":
-		e = s.DB.QueryRow(`SELECT text FROM diffs WHERE base=? AND head=?`, p.Base, p.Head).Scan(&out.Text)
-		if e == sql.ErrNoRows {
-			store := s.Store(repo)
-			a, err := store.Snapshot(p.Base)
-			if err != nil {
-				return out, err
-			}
-			b, err := store.Snapshot(p.Head)
-			if err != nil {
-				return out, err
-			}
-			out.Text, e = diff.Unified(store, a, b)
-			if e == nil {
-				_, e = s.DB.Exec(`INSERT OR IGNORE INTO diffs VALUES (?,?,?)`, p.Base, p.Head, out.Text)
-			}
+		out.Text, e = diff.Unified(store, a, b)
+		if e == nil {
+			_, e = s.DB.Exec(`INSERT OR IGNORE INTO diffs VALUES (?,?,?)`, p.Base, p.Head, out.Text)
 		}
-	case "pr_approve":
-		if p.State != "open" {
-			return out, errors.New("pull request is not open")
-		}
-		if q.Head == "" || q.Head != p.Head {
-			return out, errors.New("pull request changed; inspect the latest revision before approving")
-		}
-		_, e = s.DB.Exec(`INSERT INTO approvals VALUES (?,?,?) ON CONFLICT(pr,actor) DO UPDATE SET head=excluded.head`, p.ID, actor, p.Head)
-	case "pr_comment":
-		if !validText(q.Body) {
-			return out, errors.New("comment cannot be empty")
-		}
-		if !model.ValidID(q.Head) {
-			return out, errors.New("comment requires a reviewed revision")
-		}
-		var known int
-		if e = s.DB.QueryRow(`SELECT count(*) FROM revisions WHERE pr=? AND head=?`, p.ID, q.Head).Scan(&known); e != nil {
-			return out, e
-		}
-		if known == 0 {
-			return out, errors.New("unknown pull request revision")
-		}
-		_, e = s.DB.Exec(`INSERT INTO comments(pr,actor,head,body,created) VALUES (?,?,?,?,?)`, p.ID, actor, q.Head, q.Body, now())
-	case "pr_merge":
-		var replay protocol.Job
-		replayErr := s.DB.QueryRow(`SELECT id,pr,state,message,head FROM jobs WHERE repo=? AND actor=? AND token=?`, repo, actor, q.Token).Scan(&replay.ID, &replay.PR, &replay.State, &replay.Message, &replay.Head)
-		if replayErr == nil {
-			if replay.PR != p.ID {
-				return out, errors.New("idempotency token belongs to another pull request")
-			}
-			out.Job = &replay
-			return out, nil
-		}
-		if replayErr != sql.ErrNoRows {
-			return out, replayErr
-		}
-		if p.State != "open" || q.Token == "" {
-			return out, errors.New("open pull request and idempotency token required")
-		}
-		if q.Head != p.Head {
-			return out, errors.New("pull request changed; inspect the latest revision before merging")
-		}
-		_, e = s.DB.Exec(`INSERT OR IGNORE INTO jobs(repo,pr,state,actor,token,source) VALUES (?,?,'queued',?,?,?)`, repo, p.ID, actor, q.Token, p.Head)
-		if e != nil {
-			return out, e
-		}
-		var j protocol.Job
-		e = s.DB.QueryRow(`SELECT id,pr,state,message,head FROM jobs WHERE repo=? AND actor=? AND token=?`, repo, actor, q.Token).Scan(&j.ID, &j.PR, &j.State, &j.Message, &j.Head)
-		out.Job = &j
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
-	default:
-		e = errors.New("unsupported review operation")
 	}
 	return out, e
 }
@@ -211,21 +155,24 @@ func (s *Server) worker(ctx context.Context) {
 				s.Log.Printf("read merge queue: %v", e)
 				break
 			}
-			_, e = s.DB.Exec(`UPDATE jobs SET state='running' WHERE id=?`, id)
+			claim, e := s.DB.Exec(`UPDATE jobs SET state='running' WHERE id=? AND state='queued'`, id)
 			if e != nil {
 				break
+			}
+			if n, err := claim.RowsAffected(); err != nil || n == 0 {
+				continue // A concurrent close may have cancelled this job.
 			}
 			merged, e := s.merge(repo, pr, actor, head, id)
 			if errors.Is(e, errChecking) {
 				continue
 			}
 			if e != nil {
-				_, err := s.DB.Exec(`UPDATE jobs SET state='failed', message=? WHERE id=?`, e.Error(), id)
+				_, err := s.DB.Exec(`UPDATE jobs SET state='failed', message=? WHERE id=? AND state='running'`, e.Error(), id)
 				if err != nil {
 					s.Log.Printf("record merge failure: %v", err)
 				}
 			} else {
-				_, err := s.DB.Exec(`UPDATE jobs SET state='merged',head=?,message='' WHERE id=?`, merged, id)
+				_, err := s.DB.Exec(`UPDATE jobs SET state='merged',head=?,message='' WHERE id=? AND state='running'`, merged, id)
 				if err != nil {
 					s.Log.Printf("record merge completion: %v", err)
 				}
@@ -319,9 +266,7 @@ func (s *Server) merge(repo string, id int64, actor, expected string, jobID int6
 	if source != p.Head || state != "open" {
 		return "", errors.New("pull request changed during merge")
 	}
-	// An approval only counts while the reviewer still has write access.
-	var approved int
-	e = tx.QueryRow(`SELECT count(*) FROM approvals a WHERE a.pr=? AND a.head=? AND (a.actor=? OR EXISTS (SELECT 1 FROM grants g WHERE g.repo=? AND g.identity=a.actor AND g.role IN ('write','admin')))`, p.ID, p.Head, s.owner, repo).Scan(&approved)
+	approved, e := s.approvalCount(tx, repo, p)
 	if e != nil {
 		return "", e
 	}
@@ -335,35 +280,16 @@ func (s *Server) merge(repo string, id int64, actor, expected string, jobID int6
 			return "", errors.New("merge submitter no longer has write access")
 		}
 	}
-	rows, e := tx.Query(`SELECT name FROM required_checks WHERE repo=? ORDER BY name`, repo)
-	if e != nil {
-		return "", e
-	}
-	var names []string
-	for rows.Next() {
-		var name string
-		if e = rows.Scan(&name); e != nil {
-			rows.Close()
-			return "", e
-		}
-		names = append(names, name)
-	}
-	e = rows.Err()
-	rows.Close()
+	checks, e := s.requiredChecks(tx, repo, jobID, candidate)
 	if e != nil {
 		return "", e
 	}
 	waiting := false
-	for _, name := range names {
-		var status string
-		e = tx.QueryRow(`SELECT c.status FROM checks c WHERE c.job=? AND c.candidate=? AND c.name=? AND (c.actor=? OR EXISTS (SELECT 1 FROM grants g WHERE g.repo=? AND g.identity=c.actor AND g.role='admin'))`, jobID, candidate, name, s.owner, repo).Scan(&status)
-		if e != nil && e != sql.ErrNoRows {
-			return "", e
+	for _, check := range checks {
+		if check.Status == "failure" {
+			return "", fmt.Errorf("required check failed: %s", check.Name)
 		}
-		if status == "failure" {
-			return "", fmt.Errorf("required check failed: %s", name)
-		}
-		if status != "success" {
+		if check.Status != "success" {
 			waiting = true
 		}
 	}
@@ -382,7 +308,7 @@ func (s *Server) merge(repo string, id int64, actor, expected string, jobID int6
 	if _, e = tx.Exec(`UPDATE prs SET state='merged' WHERE repo=? AND id=?`, repo, p.ID); e != nil {
 		return "", e
 	}
-	if _, e = tx.Exec(`UPDATE jobs SET state='merged',head=?,message='' WHERE id=?`, candidate, jobID); e != nil {
+	if _, e = tx.Exec(`UPDATE jobs SET state='merged',head=?,target_head=?,message='' WHERE id=?`, candidate, target, jobID); e != nil {
 		return "", e
 	}
 	if _, e = tx.Exec(`UPDATE prs SET head=? WHERE repo=? AND source=? AND state='open'`, candidate, repo, p.Target); e != nil {

@@ -113,9 +113,16 @@ func TestUpdateTreeFileDirectoryTransitionsSeeded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed %d: WriteTree(base): %v", seed, err)
 		}
+		preview, err := s.PreviewTree(root, FileChanges(base, next))
+		if err != nil {
+			t.Fatalf("seed %d: PreviewTree failed: %v", seed, err)
+		}
 		got, err := s.UpdateTree(root, FileChanges(base, next))
 		if err != nil {
 			t.Fatalf("seed %d: UpdateTree failed: %v", seed, err)
+		}
+		if preview != got {
+			t.Fatalf("seed %d: preview %s != published tree %s", seed, preview, got)
 		}
 		want, err := s.WriteTree(next)
 		if err != nil {

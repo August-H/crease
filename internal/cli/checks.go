@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"crease/internal/protocol"
@@ -10,52 +11,77 @@ import (
 )
 
 func (a *app) checks(command string, w *workspace.Workspace, args []string) error {
-	q := protocol.Request{}
+	f := a.flags(command)
+	asJSON := f.Bool("json", false, "print policy or candidate checks as JSON")
+	var q protocol.Request
+	if command == "check" {
+		f.StringVar(&q.Name, "name", "", "check name")
+		f.StringVar(&q.Candidate, "head", "", "exact merge candidate commit ID")
+		f.StringVar(&q.Status, "status", "", "pending, success, or failure")
+	}
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	usage := errors.New("usage: crease " + usages[command])
 	if command == "policy" {
-		if len(args) == 0 || args[0] != "checks" {
-			return errors.New("usage: crease policy checks [set name...|clear]")
+		if f.Arg(0) != "checks" && f.Arg(0) != "protect" {
+			return usage
 		}
-		q.Op = "policy_get"
-		if len(args) > 1 {
-			q.Op = "policy_set"
-			if args[1] == "set" && len(args) > 2 {
-				q.Names = args[2:]
-			} else if args[1] != "clear" || len(args) != 2 {
-				return errors.New("usage: crease policy checks [set name...|clear]")
-			}
+		op := "policy"
+		if f.Arg(0) == "protect" {
+			op = "protect"
+		}
+		switch {
+		case f.NArg() == 1 || (f.NArg() == 2 && f.Arg(1) == "list"):
+			q.Op = op + "_get"
+		case f.NArg() == 2 && f.Arg(1) == "clear":
+			q.Op = op + "_set"
+		case f.NArg() > 2 && f.Arg(1) == "set":
+			q.Op = op + "_set"
+			q.Names = slices.Clone(f.Args()[2:])
+			slices.Sort(q.Names)
+			q.Names = slices.Compact(q.Names)
+		default:
+			return usage
 		}
 	} else {
-		f := a.flags("check")
-		name := f.String("name", "", "check name")
-		head := f.String("head", "", "exact merge candidate commit ID")
-		status := f.String("status", "", "pending, success, or failure")
-		if e := parse(f, args); e != nil {
-			return e
-		}
-		if f.NArg() != 1 {
-			return errors.New("usage: crease check JOB [--name name --head candidate --status success|failure|pending]")
-		}
-		id, e := strconv.ParseInt(f.Arg(0), 10, 64)
-		if e != nil || id < 1 {
-			return errors.New("invalid job ID")
+		id, err := strconv.ParseInt(f.Arg(0), 10, 64)
+		if f.NArg() != 1 || err != nil || id < 1 {
+			return usage
 		}
 		q.ID = id
 		q.Op = "check_list"
-		if *name != "" || *head != "" || *status != "" {
+		if q.Name != "" || q.Candidate != "" || q.Status != "" {
+			if q.Name == "" || q.Candidate == "" || q.Status == "" {
+				return usage
+			}
 			q.Op = "check_report"
-			q.Name = *name
-			q.Candidate = *head
-			q.Status = *status
 		}
 	}
-	c, e := a.connect(w)
-	if e != nil {
-		return e
+	c, err := a.connect(w)
+	if err != nil {
+		return err
 	}
 	defer c.Close()
-	res, e := c.Call(q)
-	if e != nil {
-		return e
+	if command == "policy" && f.Arg(0) == "protect" && !c.Capabilities[protocol.ReviewCapability] {
+		return errors.New("server does not support branch protection; upgrade the Crease server")
+	}
+	res, err := c.Call(q)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if command == "policy" {
+			names := res.Names
+			if q.Op == "policy_set" || q.Op == "protect_set" {
+				names = q.Names
+			}
+			return writeJSON(a.out, map[string]any{"policy": f.Arg(0), "names": append([]string{}, names...)})
+		}
+		if q.Op == "check_report" {
+			return writeJSON(a.out, map[string]any{"job": q.ID, "check": protocol.Check{Name: q.Name, Candidate: q.Candidate, Status: q.Status}})
+		}
+		return writeJSON(a.out, map[string]any{"job": q.ID, "checks": append([]protocol.Check{}, res.Checks...)})
 	}
 	for _, name := range res.Names {
 		fmt.Fprintln(a.out, name)
