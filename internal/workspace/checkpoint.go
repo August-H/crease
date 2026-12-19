@@ -181,7 +181,7 @@ func (w *Workspace) RestoreCheckpoint(id int64, force bool) (Checkpoint, error) 
 	if err != nil {
 		return cp, err
 	}
-	return cp, w.checkout(cp.Branch, snapshot, false, force, cp.Sparse, nil, id)
+	return cp, w.checkout(cp.Branch, snapshot, false, force, cp.Sparse, checkoutOptions{checkpoint: id})
 }
 
 // Validate before publishing a journal and again on replay. A file removed

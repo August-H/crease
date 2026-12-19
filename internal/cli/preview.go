@@ -58,7 +58,13 @@ func (a *app) previewCommit(w *workspace.Workspace, paths []string, guard worksp
 	if err != nil {
 		return err
 	}
-	right, err := w.InspectPaths(paths)
+	var right objectstore.Snapshot
+	var selected []byte
+	if len(guard.Hunks) != 0 {
+		_, right, selected, err = w.InspectHunks(paths, guard.Hunks)
+	} else {
+		right, err = w.InspectPaths(paths)
+	}
 	if err != nil {
 		return err
 	}
@@ -95,6 +101,15 @@ func (a *app) previewCommit(w *workspace.Workspace, paths []string, guard worksp
 		read, err := a.diffReader(w, left, right, true)
 		if err != nil {
 			return err
+		}
+		if len(guard.Hunks) != 0 {
+			workingRead := read
+			read = func(p string, file objectstore.File, isRight bool) ([]byte, error) {
+				if isRight && p == paths[0] {
+					return selected, nil
+				}
+				return workingRead(p, file, isRight)
+			}
 		}
 		text, err := diff.UnifiedWith(left, right, read)
 		if err != nil {

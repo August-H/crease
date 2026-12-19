@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 
 	"crease/internal/model"
 	"crease/internal/protocol"
@@ -12,13 +13,17 @@ var errChecking = errors.New("waiting for required checks")
 func (s *Server) checks(repo, actor string, q protocol.Request) (protocol.Response, error) {
 	var out protocol.Response
 	switch q.Op {
-	case "policy_set":
+	case "protect_set", "policy_set":
+		table, subject := "required_checks", "checks"
+		if q.Op == "protect_set" {
+			table, subject = "protected_branches", "branches"
+		}
 		if len(q.Names) > 32 {
-			return out, errors.New("at most 32 required checks are supported")
+			return out, fmt.Errorf("at most 32 %s are supported", subject)
 		}
 		for _, n := range q.Names {
 			if !model.ValidRef(n) {
-				return out, errors.New("invalid check name")
+				return out, fmt.Errorf("invalid name in %s policy", subject)
 			}
 		}
 		tx, e := s.DB.Begin()
@@ -26,20 +31,35 @@ func (s *Server) checks(repo, actor string, q protocol.Request) (protocol.Respon
 			return out, e
 		}
 		defer tx.Rollback()
-		if _, e = tx.Exec(`DELETE FROM required_checks WHERE repo=?`, repo); e != nil {
+		if _, e = tx.Exec("DELETE FROM "+table+" WHERE repo=?", repo); e != nil {
 			return out, e
 		}
 		for _, n := range q.Names {
-			if _, e = tx.Exec(`INSERT OR IGNORE INTO required_checks VALUES (?,?)`, repo, n); e != nil {
+			if q.Op == "protect_set" {
+				var exists bool
+				if e = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM refs WHERE repo=? AND name=? AND head!='')`, repo, n).Scan(&exists); e != nil {
+					return out, e
+				}
+				if !exists {
+					return out, fmt.Errorf("publish branch %q before protecting it", n)
+				}
+			}
+			if _, e = tx.Exec("INSERT OR IGNORE INTO "+table+" VALUES (?,?)", repo, n); e != nil {
 				return out, e
 			}
 		}
-		if _, e = tx.Exec(`UPDATE jobs SET state='queued' WHERE repo=? AND state='checking'`, repo); e != nil {
-			return out, e
+		if q.Op == "policy_set" {
+			if _, e = tx.Exec(`UPDATE jobs SET state='queued' WHERE repo=? AND state='checking'`, repo); e != nil {
+				return out, e
+			}
 		}
 		return out, tx.Commit()
-	case "policy_get":
-		rows, e := s.DB.Query(`SELECT name FROM required_checks WHERE repo=? ORDER BY name`, repo)
+	case "protect_get", "policy_get":
+		table := "required_checks"
+		if q.Op == "protect_get" {
+			table = "protected_branches"
+		}
+		rows, e := s.DB.Query("SELECT name FROM "+table+" WHERE repo=? ORDER BY name", repo)
 		if e != nil {
 			return out, e
 		}

@@ -48,6 +48,16 @@ func resolve(w *workspace.Workspace, ref string) (string, error) {
 		}
 		return head, nil
 	}
+	if name, ok := strings.CutPrefix(ref, "@"); ok {
+		t, err := w.Task(name)
+		if err != nil {
+			return "", err
+		}
+		if t.Head == "" {
+			return "", fmt.Errorf("task %q has no submission", name)
+		}
+		return t.Head, nil
+	}
 	if ref == "HEAD" {
 		return w.Head()
 	}
@@ -80,7 +90,9 @@ func resolve(w *workspace.Workspace, ref string) (string, error) {
 		// Short IDs shown by log refer to reachable cached commit metadata.
 		_, hexErr := hex.DecodeString(ref + strings.Repeat("0", len(ref)%2))
 		if hexErr == nil && strings.ToLower(ref) == ref {
-			rows, err := w.DB.Query(`SELECT head FROM branches UNION SELECT head FROM remote_refs`)
+			rows, err := w.DB.Query(`SELECT head FROM branches UNION SELECT head FROM remote_refs
+				UNION SELECT json_extract(CAST(data AS TEXT),'$.head') FROM tasks
+				UNION SELECT candidate FROM task_plans`)
 			if err != nil {
 				return "", err
 			}
