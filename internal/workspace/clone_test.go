@@ -10,6 +10,7 @@ import (
 
 	"crease/internal/model"
 	"crease/internal/objectstore"
+	"golang.org/x/sys/unix"
 )
 
 func cloneRead(t *testing.T, w *Workspace, p string) string {
@@ -234,5 +235,133 @@ func TestCloneBatchDetectsDirectoryReplacementDuringPublication(t *testing.T) {
 	check(t, e)
 	if len(entries) != 0 {
 		t.Fatal("publication followed the replacement symlink")
+	}
+}
+
+func TestCloneBatchWholeDirPublishPreservesSiblingUntrackedFiles(t *testing.T) {
+	w, head, snapshot, blobs := cloneFixture(t)
+	stage, e := w.PrepareClone("main", head, nil)
+	check(t, e)
+	defer stage.Close()
+	for id, data := range blobs {
+		check(t, stage.AddVerified(id, data))
+	}
+	// Pre-create an existing real directory with an unrelated untracked sibling
+	// file. Publication must descend into dir-0 without clobbering sibling.txt.
+	write(t, w, "dir-0/sibling.txt", "keep sibling")
+	check(t, stage.Publish())
+	check(t, w.Ready())
+	if got := cloneRead(t, w, "dir-0/sibling.txt"); got != "keep sibling" {
+		t.Fatalf("sibling file changed: %q", got)
+	}
+	for p, file := range snapshot {
+		if got := cloneRead(t, w, p); got != string(blobs[file.ID]) {
+			t.Fatalf("wrong bytes for %s", p)
+		}
+	}
+}
+
+func TestCloneBatchRejectsSymlinkRaceBeforeDirPublish(t *testing.T) {
+	w, head, _, blobs := cloneFixture(t)
+	stage, e := w.PrepareClone("main", head, nil)
+	check(t, e)
+	defer stage.Close()
+	for id, data := range blobs {
+		check(t, stage.AddVerified(id, data))
+	}
+	outside := t.TempDir()
+	stage.beforePublish = func() error {
+		return os.Symlink(outside, filepath.Join(w.Root, "dir-0"))
+	}
+	if e = stage.Publish(); e == nil {
+		t.Fatal("symlink race before directory rename was accepted")
+	}
+	if got, e := w.Head(); e != nil || got != "" {
+		t.Fatal("symlink race published a branch")
+	}
+	entries, e := os.ReadDir(outside)
+	check(t, e)
+	if len(entries) != 0 {
+		t.Fatal("directory rename wrote outside the workspace")
+	}
+}
+
+func TestCloneBatchRejectsFileCollisionWithDirectory(t *testing.T) {
+	w, head, _, blobs := cloneFixture(t)
+	stage, e := w.PrepareClone("main", head, nil)
+	check(t, e)
+	defer stage.Close()
+	for id, data := range blobs {
+		check(t, stage.AddVerified(id, data))
+	}
+	write(t, w, "dir-0", "existing regular file")
+	if e = stage.Publish(); e == nil {
+		t.Fatal("file/directory collision was accepted")
+	}
+	if got := cloneRead(t, w, "dir-0"); got != "existing regular file" {
+		t.Fatalf("existing file was damaged: %q", got)
+	}
+	check(t, w.Ready())
+}
+
+func TestCloneBatchFallsBackToLinkatWhenNoReplaceUnsupported(t *testing.T) {
+	w, head, snapshot, blobs := cloneFixture(t)
+	stage, e := w.PrepareClone("main", head, nil)
+	check(t, e)
+	stage.renameFn = func(int, string, int, string) error { return unix.ENOTSUP }
+	for id, data := range blobs {
+		check(t, stage.AddVerified(id, data))
+	}
+	check(t, stage.Publish())
+	stage.Close()
+	check(t, w.Ready())
+	if got, e := w.Head(); e != nil || got != head {
+		t.Fatal("fallback publish did not move branch head")
+	}
+	for p, file := range snapshot {
+		if got := cloneRead(t, w, p); got != string(blobs[file.ID]) {
+			t.Fatalf("fallback publish lost %s", p)
+		}
+		st, e := os.Stat(filepath.Join(w.Root, p))
+		check(t, e)
+		if (st.Mode()&0111 != 0) != (file.Mode == "exec") {
+			t.Fatalf("fallback publish lost mode for %s", p)
+		}
+	}
+	// Verify independent working inodes after fallback publication.
+	check(t, os.WriteFile(filepath.Join(w.Root, "dir-0/nested/file-000"), []byte("edit"), 0644))
+	if got := cloneRead(t, w, "dir-2/nested/file-010"); got != "shared payload 0\n" {
+		t.Fatal("fallback publish linked working files with the same blob")
+	}
+	staging, e := filepath.Glob(filepath.Join(w.Root, ".crease", "clone-stage-*"))
+	check(t, e)
+	if len(staging) != 0 {
+		t.Fatal("fallback publish leaked staging directory")
+	}
+}
+
+func TestCloneBatchBoundsWorkersAndPayloadMemory(t *testing.T) {
+	w, head, _, blobs := cloneFixture(t)
+	stage, e := w.PrepareClone("main", head, nil)
+	check(t, e)
+	defer stage.Close()
+	if stage.Workers < 1 || stage.Workers > 8 {
+		t.Fatalf("worker count out of bounds: %d", stage.Workers)
+	}
+	wanted := stage.WantedIDs()
+	if len(wanted) != len(blobs) {
+		t.Fatalf("WantedIDs count = %d, want %d", len(wanted), len(blobs))
+	}
+	for _, id := range wanted {
+		if _, ok := blobs[id]; !ok {
+			t.Fatalf("unexpected wanted ID %s", id)
+		}
+	}
+	for id, data := range blobs {
+		check(t, stage.AddVerified(id, data))
+	}
+	check(t, stage.Wait())
+	if stage.PeakBytes() <= 0 || stage.PeakBytes() > cloneMemoryLimit {
+		t.Fatalf("peak checkout bytes out of bounds: %d", stage.PeakBytes())
 	}
 }

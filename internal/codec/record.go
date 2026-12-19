@@ -21,6 +21,37 @@ const MaxDepth = 8
 var ErrEnd = errors.New("end of binary object stream")
 
 var writers = sync.Pool{New: func() any { w, _ := flate.NewWriter(io.Discard, flate.BestSpeed); return w }}
+var readers = sync.Pool{}
+
+func decompress(src []byte, rawLen int) ([]byte, error) {
+	br := bytes.NewReader(src)
+	var r io.ReadCloser
+	if pooled := readers.Get(); pooled != nil {
+		r = pooled.(io.ReadCloser)
+		if e := r.(flate.Resetter).Reset(br, nil); e != nil {
+			return nil, e
+		}
+	} else {
+		r = flate.NewReader(br)
+	}
+	initCap := rawLen
+	if initCap > 64<<10 {
+		initCap = 64 << 10
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, initCap))
+	_, e := io.Copy(buf, io.LimitReader(r, model.MaxObject+9))
+	ce := r.Close()
+	if e == nil && ce == nil {
+		readers.Put(r)
+	}
+	if e != nil {
+		return nil, e
+	}
+	if ce != nil {
+		return nil, ce
+	}
+	return buf.Bytes(), nil
+}
 
 func compress(b []byte) []byte {
 	var out bytes.Buffer
@@ -131,14 +162,9 @@ func Decode(b []byte, get func(string) (model.Object, error)) (model.Object, err
 	rawLen := int(binary.BigEndian.Uint32(b[34:]))
 	data := b[Header:]
 	if b[33] != 0 {
-		r := flate.NewReader(bytes.NewReader(data))
-		decoded, e := io.ReadAll(io.LimitReader(r, model.MaxObject+9))
-		ce := r.Close()
+		decoded, e := decompress(data, rawLen)
 		if e != nil {
 			return model.Object{}, e
-		}
-		if ce != nil {
-			return model.Object{}, ce
 		}
 		if len(decoded) > model.MaxObject+8 {
 			return model.Object{}, errors.New("decompressed record exceeds limit")
