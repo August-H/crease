@@ -395,3 +395,66 @@ stage.onpointerup=e=>{
   if(d.selecting||d.pan)render();else record(tool,symbols[tool])
 }
 stage.onpointercancel=()=>{if(drag){drag.l.bitmap=drag.orig;selection=drag.sel;drag=null;render()}}
+async function versions(){
+  ask('Crease history','<p>Loading repository history…</p>')
+  try{
+    const response=await fetch('/history.json'),{commits}=await response.json()
+    if(!dialog.open)return
+    $('fields').replaceChildren()
+    const intro=document.createElement('p');intro.textContent='paint / main · Editor source history. Your drawings stay in this browser.';$('fields').append(intro)
+    for(const entry of commits){
+      const p=document.createElement('p'),code=document.createElement('code')
+      code.textContent=entry.id.slice(0,8);p.append(code,'  '+entry.message);$('fields').append(p)
+    }
+  }catch{$('fields').textContent='Crease history is available on the demo server.'}
+}
+$('versions').onclick=versions
+function allPixels(){selection={x:0,y:0,w:W,h:H};render()}
+function flip(horizontal){transform('Flip image',W,H,(c,a)=>{c.translate(horizontal?W:0,horizontal?0:H);c.scale(horizontal?-1:1,horizontal?1:-1);c.drawImage(a,0,0)})}
+const click=id=>()=>$(id).click()
+const menus={
+ File:[['New…',newDoc,'Ctrl N'],['Open…',openFile,'Ctrl O'],['Open sample',()=>guard(sample)],['Save project',save,'Ctrl S'],['Export image…',exportImage,'Ctrl Shift S']],
+ Edit:[['Undo',click('undo'),'Ctrl Z'],['Redo',click('redo'),'Ctrl Y'],['Cut',()=>copyArea(true),'Ctrl X'],['Copy',()=>copyArea(),'Ctrl C'],['Paste as layer',paste,'Ctrl V'],['Select all',allPixels,'Ctrl A'],['Deselect',deselect,'Esc'],['Clear',clearArea,'Del']],
+ Image:[['Resize…',resize],['Crop to selection',crop],['Rotate 90° clockwise',()=>transform('Rotate',H,W,(c,a)=>{c.translate(H,0);c.rotate(Math.PI/2);c.drawImage(a,0,0)})],['Flip horizontal',()=>flip(true)],['Flip vertical',()=>flip(false)],['Flatten',()=>{const a=copy(image);layers=[];at=-1;make('Background').drawImage(a,0,0);record('Flatten')}]],
+ Layers:[['New layer',add],['Rename…',rename],['Duplicate',click('duplicate')],['Merge down',click('merge')],['Delete',click('remove')]],
+ Adjustments:[['Brightness…',()=>adjust('Brightness',n=>'brightness('+n+'%)',0,200,120)],['Contrast…',()=>adjust('Contrast',n=>'contrast('+n+'%)',0,300,130)],['Saturation…',()=>adjust('Saturation',n=>'saturate('+n+'%)',0,300,150)],['Hue…',()=>adjust('Hue',n=>'hue-rotate('+n+'deg)',-180,180,90)],['Black and white',()=>effect('Black and white','grayscale(1)')],['Invert colors',()=>effect('Invert colors','invert(1)')]],
+ Effects:[['Gaussian blur…',()=>adjust('Gaussian blur',n=>'blur('+n+'px)',1,50,5)],['Sepia',()=>effect('Sepia','sepia(1)')],['Soft glow',()=>effect('Soft glow','blur(2px) brightness(1.1) saturate(1.3)')]],
+ Help:[['How to use Pigment',()=>ask('Pigment shortcuts','<p>Hover over a tool to see its shortcut. Right-click to use the secondary color. X swaps colors, D resets them.</p><p>Drag to select pixels, then use Move, Crop or Delete. Double-click an active layer to rename it.</p><p>Scroll to zoom. Hold Space to pan. Press 0 to fit.</p><p>Save a .pigment project to keep layers. Export combines visible layers. Files stay on this device.</p>')],['Crease history',versions]]
+}
+let menu
+function closeMenu(){menu?.remove();menu=null}
+document.addEventListener('pointerdown',e=>{if(!e.target.closest('nav,.dropdown'))closeMenu()})
+for(const [name,list] of Object.entries(menus)){
+  const trigger=btn('',name,()=>{
+    const close=menu?.dataset.menu===name;closeMenu();if(close)return
+    menu=document.createElement('div');menu.className='dropdown';menu.dataset.menu=name
+    const r=trigger.getBoundingClientRect()
+    for(const [label,fn,key] of list){
+      const b=btn('',label,()=>{closeMenu();fn()},label)
+      if(key){const k=document.createElement('small');k.textContent=key;b.append(k)}
+      menu.append(b)
+    }
+    document.body.append(menu);menu.style.top=r.bottom+4+'px';menu.style.left=Math.max(3,Math.min(r.left,innerWidth-menu.offsetWidth-4))+'px'
+  },name)
+  $('menus').append(trigger)
+}
+document.addEventListener('keydown',e=>{
+  if(dialog.open||drag||e.target.matches('input,select,textarea'))return
+  const k=e.key.toLowerCase()
+  if(e.ctrlKey||e.metaKey){
+    const fn={z:click(e.shiftKey?'redo':'undo'),y:click('redo'),a:allPixels,c:()=>copyArea(),x:()=>copyArea(true),v:clip?paste:null,s:e.shiftKey?exportImage:save,o:openFile,n:newDoc,d:deselect}[k]
+    if(fn){e.preventDefault();fn()}return
+  }
+  if(k===' '){space=true;e.preventDefault()}
+  if(k==='escape'){closeMenu();deselect()}
+  if(k==='delete'||k==='backspace')clearArea()
+  if(k==='enter'&&tool==='Crop'&&selection)crop()
+  if(k==='0')fit()
+  if(k==='x')$('swap').click()
+  if(k==='d')$('reset').click()
+  if(keys[k])choose(keys[k])
+})
+window.onkeyup=e=>{if(e.code==='Space')space=false}
+window.onblur=()=>space=false
+window.onbeforeunload=e=>{if(saved!==undo[step]){e.preventDefault();e.returnValue=true}}
+choose('Brush');sample()
