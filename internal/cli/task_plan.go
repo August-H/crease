@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -64,11 +65,10 @@ func (a *app) taskPlan(w *workspace.Workspace, names []string, patch, asJSON boo
 	}
 	slices.Sort(plan.Required)
 	plan.Required = slices.Compact(plan.Required)
-	start, err := w.Store.Snapshot(head)
-	if err != nil {
-		return err
-	}
-	current, tip := start, head
+	tip := head
+	// Track just the new side of each worker history. Most parallel branches
+	// share the coordinator's starting point and no other new commits.
+	batch := make(map[string]bool)
 	for _, t := range tasks {
 		if t.After != "" {
 			dep, err := w.Task(t.After)
@@ -79,27 +79,16 @@ func (a *app) taskPlan(w *workspace.Workspace, names []string, patch, asJSON boo
 				return fmt.Errorf("task %q was based on a superseded submission of %q", t.Name, t.After)
 			}
 		}
-		ok, err := w.Store.IsAncestor(t.Base, tip)
+		if t.Base != head {
+			// A different starting point may share history on either side
+			// of the cutoff. Use normal merge-base selection from here on.
+			batch = nil
+		}
+		base, err := taskMergeBase(w.Store, batch, tip, t)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return fmt.Errorf("base of %q is missing from target; include its prerequisite %q first", t.Name, t.After)
-		}
-		if included, err := w.Store.IsAncestor(t.Head, tip); err != nil {
-			return err
-		} else if included {
-			return fmt.Errorf("task %q is already included", t.Name)
-		}
-		base, err := w.Store.MergeBase(tip, t.Head)
-		if err != nil {
-			return err
-		}
-		before, err := w.Store.Snapshot(base)
-		if err != nil {
-			return err
-		}
-		after, err := w.Store.Snapshot(t.Head)
+		before, current, after, err := taskMergeInputs(w.Store, base, tip, t.Head)
 		if err != nil {
 			return err
 		}
@@ -137,10 +126,13 @@ func (a *app) taskPlan(w *workspace.Workspace, names []string, patch, asJSON boo
 		if err != nil {
 			return err
 		}
-		current = merged
 		plan.Tree = tree
 	}
 	plan.Candidate = tip
+	start, current, err := w.Store.ChangedSnapshots(head, tip)
+	if err != nil {
+		return err
+	}
 	plan.Changes = describeChanges(start, current)
 	if patch {
 		plan.Patch, err = taskPatch(w, start, current, asJSON)
@@ -166,4 +158,85 @@ func (a *app) taskPlan(w *workspace.Workspace, names []string, patch, asJSON boo
 	}
 	fmt.Fprint(a.out, plan.Patch)
 	return nil
+}
+
+// Submission checked that every new parent chain ends at t.Base. When the
+// batch has a common cut point, two disjoint sets of new commits can only
+// meet at that base. For shared history use the general DAG algorithm.
+func taskMergeBase(store objectstore.Store, batch map[string]bool, tip string, t workspace.Task) (string, error) {
+	if batch != nil {
+		if batch[t.Head] {
+			return "", fmt.Errorf("task %q is already included", t.Name)
+		}
+		visited := map[string]bool{}
+		shared := false
+		queue := []string{t.Head}
+		for len(queue) > 0 {
+			id := queue[len(queue)-1]
+			queue = queue[:len(queue)-1]
+			if id == t.Base || visited[id] {
+				continue
+			}
+			if batch[id] {
+				shared = true
+				continue
+			}
+			if len(visited) >= 10000 {
+				return "", errors.New("task history exceeds 10000 commits")
+			}
+			visited[id] = true
+			c, err := store.Commit(id)
+			if err != nil {
+				return "", err
+			}
+			if len(c.Parents) == 0 {
+				return "", errors.New("task base missing from submission")
+			}
+			queue = append(queue, c.Parents...)
+		}
+		maps.Copy(batch, visited)
+		if !shared {
+			return t.Base, nil
+		}
+	} else {
+		ok, err := store.IsAncestor(t.Base, tip)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", fmt.Errorf("base of %q is missing from target; include its prerequisite %q first", t.Name, t.After)
+		}
+		if included, err := store.IsAncestor(t.Head, tip); err != nil {
+			return "", err
+		} else if included {
+			return "", fmt.Errorf("task %q is already included", t.Name)
+		}
+	}
+	return store.MergeBase(tip, t.Head)
+}
+
+// Reconstruct three complete views of only the affected paths. A path
+// changed on one side must carry its base value on the unchanged side.
+// Directory IDs let ChangedSnapshots skip all untouched subtrees.
+func taskMergeInputs(store objectstore.Store, base, left, right string) (objectstore.Snapshot, objectstore.Snapshot, objectstore.Snapshot, error) {
+	before, ours, err := store.ChangedSnapshots(base, left)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	old, theirs, err := store.ChangedSnapshots(base, right)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for path, file := range before {
+		if _, changed := old[path]; !changed {
+			theirs[path] = file
+		}
+	}
+	for path, file := range old {
+		if _, changed := before[path]; !changed {
+			ours[path] = file
+			before[path] = file
+		}
+	}
+	return before, ours, theirs, nil
 }
