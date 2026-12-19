@@ -20,7 +20,7 @@ import (
 	"crease/internal/objectstore"
 )
 
-const schema = `
+const schema = taskSchema + `
 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS branches (name TEXT PRIMARY KEY, head TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tracked (path TEXT PRIMARY KEY);
@@ -66,6 +66,7 @@ type Change struct {
 	Path string
 }
 type Journal struct {
+	Landing    bool                 `json:"landing,omitempty"`
 	Checkpoint int64                `json:"checkpoint,omitempty"`
 	From       objectstore.Snapshot `json:"from"`
 	To         objectstore.Snapshot `json:"to"`
@@ -1024,14 +1025,21 @@ func (w *Workspace) Switch(name string) error {
 }
 
 func (w *Workspace) StartMerge(m MergeState, sparse []string) error {
-	return w.checkout(m.Branch, m.Pending, false, false, sparse, &m, 0)
+	return w.checkout(m.Branch, m.Pending, false, false, sparse, checkoutOptions{merge: &m})
 }
 
 func (w *Workspace) Checkout(branch, head string, move, force bool, sparse []string) error {
-	return w.checkout(branch, head, move, force, sparse, nil, 0)
+	return w.checkout(branch, head, move, force, sparse, checkoutOptions{})
 }
 
-func (w *Workspace) checkout(branch, head string, move, force bool, sparse []string, merge *MergeState, checkpoint int64) error {
+type checkoutOptions struct {
+	merge      *MergeState
+	checkpoint int64
+	landing    bool
+}
+
+func (w *Workspace) checkout(branch, head string, move, force bool, sparse []string, opts checkoutOptions) error {
+	merge := opts.merge
 	if e := w.Ready(); e != nil {
 		return e
 	}
@@ -1077,7 +1085,7 @@ func (w *Workspace) checkout(branch, head string, move, force bool, sparse []str
 	if e != nil {
 		return e
 	}
-	j := Journal{From: visible(from, w.Sparse()), To: visible(full, sparse), Full: full, Branch: branch, Head: head, Move: move, Sparse: sparse, Merge: merge, Checkpoint: checkpoint}
+	j := Journal{From: visible(from, w.Sparse()), To: visible(full, sparse), Full: full, Branch: branch, Head: head, Move: move, Sparse: sparse, Merge: merge, Checkpoint: opts.checkpoint, Landing: opts.landing}
 	if j.Checkpoint != 0 {
 		tracked, err := w.checkpointPaths(j)
 		if err != nil {
@@ -1170,6 +1178,9 @@ func (w *Workspace) Recover() error {
 }
 func (w *Workspace) apply(j Journal, recovering bool) error {
 	// Validate everything before a journal can remove or overwrite a path.
+	if _, err := w.landingTasks(j); err != nil {
+		return err
+	}
 	if !model.ValidRef(j.Branch) || (j.Head != "" && !model.ValidID(j.Head)) {
 		return errors.New("invalid operation journal reference")
 	}
@@ -1357,6 +1368,10 @@ func (w *Workspace) finishCheckout(j Journal) error {
 // publishCheckout commits metadata only after working files are durable. A
 // checkpoint may track missing paths in addition to the files in its tree.
 func (w *Workspace) publishCheckout(j Journal, tracked objectstore.Snapshot) error {
+	tasks, err := w.landingTasks(j)
+	if err != nil {
+		return err
+	}
 	if j.Merge != nil {
 		mb, e := json.Marshal(*j.Merge)
 		if e != nil {
@@ -1374,6 +1389,15 @@ func (w *Workspace) publishCheckout(j Journal, tracked objectstore.Snapshot) err
 	if e = replaceTracked(tx, tracked); e != nil {
 		return e
 	}
+	for _, task := range tasks {
+		if task.State == "landed" {
+			continue
+		}
+		task.State, task.Landed = "landed", j.Head
+		if e = saveTask(tx, &task); e != nil {
+			return e
+		}
+	}
 	if j.Move {
 		var old string
 		_ = tx.QueryRow(`SELECT head FROM branches WHERE name=?`, j.Branch).Scan(&old)
@@ -1383,8 +1407,10 @@ func (w *Workspace) publishCheckout(j Journal, tracked objectstore.Snapshot) err
 		if _, e = tx.Exec(`INSERT INTO config VALUES ('branch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, j.Branch); e != nil {
 			return e
 		}
-		if _, e = tx.Exec(`INSERT INTO movements(branch,old,head,time) VALUES (?,?,?,?)`, j.Branch, old, j.Head, time.Now().UTC().Format(time.RFC3339Nano)); e != nil {
-			return e
+		if !j.Landing || old != j.Head {
+			if _, e = tx.Exec(`INSERT INTO movements(branch,old,head,time) VALUES (?,?,?,?)`, j.Branch, old, j.Head, time.Now().UTC().Format(time.RFC3339Nano)); e != nil {
+				return e
+			}
 		}
 	}
 	sparse := j.Sparse

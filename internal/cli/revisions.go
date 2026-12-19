@@ -48,6 +48,16 @@ func resolve(w *workspace.Workspace, ref string) (string, error) {
 		}
 		return head, nil
 	}
+	if name, ok := strings.CutPrefix(ref, "@"); ok {
+		t, err := w.Task(name)
+		if err != nil {
+			return "", err
+		}
+		if t.Head == "" {
+			return "", fmt.Errorf("task %q has no submission", name)
+		}
+		return t.Head, nil
+	}
 	if ref == "HEAD" {
 		return w.Head()
 	}
