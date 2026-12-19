@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -23,8 +24,10 @@ func assertWorkingFile(t *testing.T, root, rel, wantBody string, wantMode os.Fil
 	}
 	st, err := os.Lstat(full)
 	must(t, err)
-	if got := st.Mode().Perm(); got != wantMode {
-		t.Fatalf("%s mode = %04o, want %04o", rel, got, wantMode)
+	if runtime.GOOS != "windows" {
+		if got := st.Mode().Perm(); got != wantMode {
+			t.Fatalf("%s mode = %04o, want %04o", rel, got, wantMode)
+		}
 	}
 }
 

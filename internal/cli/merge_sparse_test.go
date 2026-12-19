@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -44,13 +45,18 @@ func putMode(t *testing.T, dir, rel, content string, mode os.FileMode) {
 	}
 }
 
-func fileModeExec(t *testing.T, dir, rel string) bool {
+func assertExecMode(t *testing.T, dir, rel string, want bool) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
 	st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return st.Mode()&0111 != 0
+	if got := st.Mode()&0111 != 0; got != want {
+		t.Fatalf("%s executable = %v, want %v", rel, got, want)
+	}
 }
 
 type sparseMergeRepo struct {
@@ -219,33 +225,23 @@ func TestSparseMergeMatchesFullCheckoutOracle(t *testing.T) {
 			if got := get(t, sparse.dir, tc.conflictPath); got != "resolved-value\n" {
 				t.Fatalf("conflict content = %q", got)
 			}
-			if !fileModeExec(t, sparse.dir, tc.conflictPath) {
-				t.Fatalf("conflict executable bit lost")
-			}
+			assertExecMode(t, sparse.dir, tc.conflictPath, true)
 			if got := get(t, sparse.dir, "hidden/added"); got != "incoming-added\n" {
 				t.Fatalf("hidden/added = %q", got)
 			}
-			if !fileModeExec(t, sparse.dir, "hidden/added") {
-				t.Fatalf("hidden/added executable bit lost")
-			}
+			assertExecMode(t, sparse.dir, "hidden/added", true)
 			if got := get(t, sparse.dir, "hidden/edit"); got != "new-hidden\n" {
 				t.Fatalf("hidden/edit = %q", got)
 			}
 			if _, err := os.Stat(filepath.Join(sparse.dir, "hidden/gone")); !os.IsNotExist(err) {
 				t.Fatalf("hidden/gone was not deleted: %v", err)
 			}
-			if !fileModeExec(t, sparse.dir, "hidden/exec_on") {
-				t.Fatalf("hidden/exec_on executable bit change lost")
-			}
-			if fileModeExec(t, sparse.dir, "hidden/exec_off") {
-				t.Fatalf("hidden/exec_off executable bit removal lost")
-			}
+			assertExecMode(t, sparse.dir, "hidden/exec_on", true)
+			assertExecMode(t, sparse.dir, "hidden/exec_off", false)
 			if got := get(t, sparse.dir, "shown/clean"); got != "clean-feature\n" {
 				t.Fatalf("shown/clean = %q", got)
 			}
-			if !fileModeExec(t, sparse.dir, "shown/script") {
-				t.Fatalf("shown/script executable bit lost")
-			}
+			assertExecMode(t, sparse.dir, "shown/script", true)
 		})
 	}
 }
@@ -289,22 +285,16 @@ func TestSparseMergeAbortRestoresExactStartingState(t *testing.T) {
 			if got := get(t, repo.dir, "shown/clean"); got != "clean-base\n" {
 				t.Fatalf("shown/clean after abort = %q", got)
 			}
-			if fileModeExec(t, repo.dir, "shown/clean") {
-				t.Fatal("shown/clean mode not restored")
-			}
+			assertExecMode(t, repo.dir, "shown/clean", false)
 			if got := get(t, repo.dir, "shown/script"); got != "#!/bin/sh\necho base\n" {
 				t.Fatalf("shown/script after abort = %q", got)
 			}
-			if fileModeExec(t, repo.dir, "shown/script") {
-				t.Fatal("shown/script mode not restored")
-			}
+			assertExecMode(t, repo.dir, "shown/script", false)
 			if tc.conflictPath == "shown/a" {
 				if got := get(t, repo.dir, "shown/a"); got != "ours-conflict\n" {
 					t.Fatalf("shown/a after abort = %q", got)
 				}
-				if fileModeExec(t, repo.dir, "shown/a") {
-					t.Fatal("shown/a mode not restored")
-				}
+				assertExecMode(t, repo.dir, "shown/a", false)
 			}
 			if st := runLocalCLI(t, repo.dir, "status", "--short"); st != "" {
 				t.Fatalf("expected clean workspace after abort, got:\n%s", st)
@@ -321,12 +311,8 @@ func TestSparseMergeAbortRestoresExactStartingState(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(repo.dir, "hidden/added")); !os.IsNotExist(err) {
 				t.Fatalf("hidden/added should not exist after abort: %v", err)
 			}
-			if fileModeExec(t, repo.dir, "hidden/exec_on") {
-				t.Fatal("hidden/exec_on mode changed after abort")
-			}
-			if !fileModeExec(t, repo.dir, "hidden/exec_off") {
-				t.Fatal("hidden/exec_off mode changed after abort")
-			}
+			assertExecMode(t, repo.dir, "hidden/exec_on", false)
+			assertExecMode(t, repo.dir, "hidden/exec_off", true)
 		})
 	}
 }

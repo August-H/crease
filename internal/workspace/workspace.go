@@ -18,7 +18,6 @@ import (
 	"crease/internal/metadata"
 	"crease/internal/model"
 	"crease/internal/objectstore"
-	"golang.org/x/sys/unix"
 )
 
 const schema = `
@@ -257,7 +256,7 @@ func open(root string) (*Workspace, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+	if e = lockFile(f); e != nil {
 		f.Close()
 		return nil, errors.New("another Crease command is using this workspace")
 	}
@@ -277,7 +276,7 @@ func (w *Workspace) Close() {
 		_ = w.saveIndex()
 	}
 	w.DB.Close()
-	unix.Flock(int(w.lock.Fd()), unix.LOCK_UN)
+	unlockFile(w.lock)
 	w.lock.Close()
 }
 func (w *Workspace) Config(k string) string {

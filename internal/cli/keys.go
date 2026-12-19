@@ -84,7 +84,7 @@ func (a *app) key(args []string) error {
 			fmt.Fprintln(a.out, fingerprint)
 			return nil
 		case "copy":
-			if _, err = clipboard(false, public); err != nil {
+			if _, err = runClipboard(false, public); err != nil {
 				return err
 			}
 			fmt.Fprintf(a.out, "Copied public key to clipboard.\nFingerprint: %s\n", fingerprint)
@@ -93,7 +93,7 @@ func (a *app) key(args []string) error {
 				return err
 			}
 			fmt.Fprintln(a.err, "Fingerprint:", fingerprint)
-			if _, err = clipboard(false, public); err != nil {
+			if _, err = runClipboard(false, public); err != nil {
 				fmt.Fprintln(a.err, "Clipboard unavailable here; copy the public key printed above.")
 			} else {
 				fmt.Fprintln(a.err, "Public key copied to clipboard. Send it to the repository owner.")
@@ -115,7 +115,7 @@ func (a *app) accessKey(args []string, fromClipboard bool) (ssh.PublicKey, error
 	var err error
 	switch {
 	case fromClipboard:
-		raw, err = clipboard(true, nil)
+		raw, err = runClipboard(true, nil)
 	case len(args) == 0:
 		fmt.Fprint(a.err, "Paste the SSH public key, then press Enter: ")
 		line, readErr := bufio.NewReader(io.LimitReader(a.in, identity.MaxPublicKey+1)).ReadString('\n')
@@ -179,6 +179,8 @@ func (b *clipboardBuffer) Write(p []byte) (int, error) {
 	b.raw = append(b.raw, p...)
 	return n, nil
 }
+
+var runClipboard = clipboard
 
 func clipboard(read bool, public []byte) ([]byte, error) {
 	for _, args := range clipboardCommands(read) {

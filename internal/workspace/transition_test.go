@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -253,13 +254,13 @@ func TestTransitionInterruptedRecoveryBothDirections(t *testing.T) {
 		if got := readFileText(t, root, "a/sub/b"); got != "nested-exec\n" {
 			t.Fatalf("a/sub/b = %q", got)
 		}
-		if !isExec(t, root, "a/sub/b") {
+		if runtime.GOOS != "windows" && !isExec(t, root, "a/sub/b") {
 			t.Fatal("a/sub/b executable bit lost after recovery")
 		}
 		if got := readFileText(t, root, "a/c"); got != "nested-plain\n" {
 			t.Fatalf("a/c = %q", got)
 		}
-		if isExec(t, root, "a/c") {
+		if runtime.GOOS != "windows" && isExec(t, root, "a/c") {
 			t.Fatal("a/c should not be executable")
 		}
 		check(t, w.Clean())
@@ -342,7 +343,7 @@ func TestTransitionInterruptedRecoveryBothDirections(t *testing.T) {
 		if got := readFileText(t, root, "a"); got != "as-file\n" {
 			t.Fatalf("a = %q", got)
 		}
-		if !isExec(t, root, "a") {
+		if runtime.GOOS != "windows" && !isExec(t, root, "a") {
 			t.Fatal("a executable bit lost after recovery")
 		}
 		check(t, w.Clean())

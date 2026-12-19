@@ -49,15 +49,11 @@ func TestFileDirectoryTransitionCommitAndSwitch(t *testing.T) {
 		if got := get(t, dir, "a/sub/b"); got != "nested-exec\n" {
 			t.Fatalf("a/sub/b = %q", got)
 		}
-		if !fileModeExec(t, dir, "a/sub/b") {
-			t.Fatal("a/sub/b lost executable mode")
-		}
+		assertExecMode(t, dir, "a/sub/b", true)
 		if got := get(t, dir, "a/plain"); got != "nested-plain\n" {
 			t.Fatalf("a/plain = %q", got)
 		}
-		if fileModeExec(t, dir, "a/plain") {
-			t.Fatal("a/plain should not be executable")
-		}
+		assertExecMode(t, dir, "a/plain", false)
 		if st := runLocalCLI(t, dir, "status", "--short"); st != "" {
 			t.Fatalf("dirty status on asdir:\n%s", st)
 		}
@@ -66,9 +62,7 @@ func TestFileDirectoryTransitionCommitAndSwitch(t *testing.T) {
 		if got := get(t, dir, "a"); got != "file-v1\n" {
 			t.Fatalf("a = %q", got)
 		}
-		if !fileModeExec(t, dir, "a") {
-			t.Fatal("a lost executable mode on asfile")
-		}
+		assertExecMode(t, dir, "a", true)
 		if st := runLocalCLI(t, dir, "status", "--short"); st != "" {
 			t.Fatalf("dirty status on asfile:\n%s", st)
 		}
@@ -134,9 +128,7 @@ func TestFileDirectoryTransitionCommitAndSwitch(t *testing.T) {
 		if got := get(t, dir, "a"); got != "file-v2\n" {
 			t.Fatalf("a = %q", got)
 		}
-		if fileModeExec(t, dir, "a") {
-			t.Fatal("a should not be executable on main")
-		}
+		assertExecMode(t, dir, "a", false)
 		if got := get(t, dir, "sibling/keep"); got != "keep\n" {
 			t.Fatalf("sibling/keep = %q", got)
 		}
@@ -168,9 +160,7 @@ func TestFileDirectoryTransitionCommitAndSwitch(t *testing.T) {
 		if got := get(t, dir, "a"); got != "file-content\n" {
 			t.Fatalf("a = %q", got)
 		}
-		if !fileModeExec(t, dir, "a") {
-			t.Fatal("a lost executable mode")
-		}
+		assertExecMode(t, dir, "a", true)
 		if st := runLocalCLI(t, dir, "status", "--short"); st != "" {
 			t.Fatalf("dirty status:\n%s", st)
 		}
@@ -179,9 +169,7 @@ func TestFileDirectoryTransitionCommitAndSwitch(t *testing.T) {
 		if got := get(t, dir, "a/nested/b"); got != "dir-content\n" {
 			t.Fatalf("a/nested/b = %q", got)
 		}
-		if !fileModeExec(t, dir, "a/nested/b") {
-			t.Fatal("a/nested/b lost executable mode")
-		}
+		assertExecMode(t, dir, "a/nested/b", true)
 		if st := runLocalCLI(t, dir, "status", "--short"); st != "" {
 			t.Fatalf("dirty status:\n%s", st)
 		}

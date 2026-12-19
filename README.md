@@ -94,7 +94,7 @@ make stress  # Crease vs Git stress suite
 
 ### CI and local reproduction
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pull requests and pushes to `main` with read-only permissions and disposable local fixtures: native Ubuntu and macOS runners execute `make check`, the native filesystem monitor race test (`inotify` on Linux, `kqueue` on macOS), and the Python script test suite; Ubuntu also runs a small stress smoke test and uploads its JSON and Markdown reports.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pull requests and pushes to `main` with read-only permissions and disposable local fixtures: macOS (`macos-latest`), Debian (`debian:bookworm`), and Windows (`windows-latest`) jobs run Go checks, the filesystem monitor test (`kqueue` on macOS, `inotify` on Debian Linux, polling watcher on Windows), and the Python script test suite; Linux also runs a small stress smoke test and uploads its JSON and Markdown reports.
 
 Reproduce the CI checks locally:
 

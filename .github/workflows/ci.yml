@@ -14,14 +14,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
-    name: Native checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  checks-macos:
+    name: Native checks (macOS)
+    runs-on: macos-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -58,6 +54,130 @@ jobs:
           log="${RUNNER_TEMP}/python-tests.log"
           python3 -B -m unittest discover -s scripts 2>&1 | tee "${log}"
           python3 -B - "${log}" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not match or int(match.group(1)) < 6:
+              raise SystemExit(f"expected at least 6 Python tests, got:\n{text}")
+          if not re.search(r"^OK$", text, re.MULTILINE):
+              raise SystemExit(f"expected clean OK without skips, got:\n{text}")
+          PY
+
+  checks-debian:
+    name: Native checks (Debian)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Debian toolchain dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gcc \
+            git \
+            libc6-dev \
+            make \
+            openssh-client \
+            python3
+          rm -rf /var/lib/apt/lists/*
+          cat /etc/os-release
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go checks
+        run: make check
+
+      - name: Verify native filesystem monitor test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/monitor-test.log"
+          go test -race -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace | tee "${log}"
+          grep -q '^--- PASS: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts ' "${log}"
+          ! grep -q '^--- SKIP: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts' "${log}"
+
+      - name: Run Python script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/python-tests.log"
+          python3 -B -m unittest discover -s scripts 2>&1 | tee "${log}"
+          python3 -B - "${log}" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not match or int(match.group(1)) < 6:
+              raise SystemExit(f"expected at least 6 Python tests, got:\n{text}")
+          if not re.search(r"^OK$", text, re.MULTILINE):
+              raise SystemExit(f"expected clean OK without skips, got:\n{text}")
+          PY
+
+  checks-windows:
+    name: Native checks (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run Go checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          test -z "$(gofmt -l cmd internal scripts/benchserver)"
+          go build -trimpath -o bin/crease.exe ./cmd/crease
+          go test -timeout 180s ./...
+
+      - name: Verify filesystem monitor test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/monitor-test.log"
+          go test -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace | tee "${log}"
+          grep -q '^--- PASS: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts ' "${log}"
+          ! grep -q '^--- SKIP: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts' "${log}"
+
+      - name: Run Python script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/python-tests.log"
+          python -B -m unittest discover -s scripts 2>&1 | tee "${log}"
+          python -B - "${log}" <<'PY'
           import pathlib
           import re
           import sys

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -216,11 +217,13 @@ func TestFileCacheDoesNotHideSameSizeEdits(t *testing.T) {
 	if first.ID == changed.ID {
 		t.Fatal("cache hid a same-size edit with restored mtime")
 	}
-	check(t, os.Chmod(filepath.Join(w.Root, "a"), 0755))
-	exec, e := w.ReadFile("a")
-	check(t, e)
-	if exec.Mode != "exec" {
-		t.Fatal("cache hid executable-bit change")
+	if runtime.GOOS != "windows" {
+		check(t, os.Chmod(filepath.Join(w.Root, "a"), 0755))
+		exec, e := w.ReadFile("a")
+		check(t, e)
+		if exec.Mode != "exec" {
+			t.Fatal("cache hid executable-bit change")
+		}
 	}
 }
 func TestCommitDoesNotPublishWhenPackFlushFails(t *testing.T) {
@@ -269,8 +272,10 @@ func assertFileBytesAndMode(t *testing.T, root, rel, wantBytes string, wantMode 
 	if e != nil {
 		t.Fatalf("stat %s: %v", rel, e)
 	}
-	if got := st.Mode().Perm(); got != wantMode {
-		t.Fatalf("%s mode = %04o, want %04o", rel, got, wantMode)
+	if runtime.GOOS != "windows" {
+		if got := st.Mode().Perm(); got != wantMode {
+			t.Fatalf("%s mode = %04o, want %04o", rel, got, wantMode)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -103,7 +104,7 @@ func TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts(t *testing.T) {
 	check(t, e)
 	snapshot, e := w.Store.Snapshot(head)
 	check(t, e)
-	if snapshot["src/a"].Mode != "exec" {
+	if runtime.GOOS != "windows" && snapshot["src/a"].Mode != "exec" {
 		t.Fatal("monitor hid executable mode change")
 	}
 	if _, ok := snapshot["deleted/b"]; ok {

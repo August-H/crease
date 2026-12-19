@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -50,6 +51,9 @@ func TestGitPatchMetadataAndApplication(t *testing.T) {
 			if !strings.HasPrefix(text, "diff --git ") || !strings.Contains(text, tc.header) {
 				t.Fatalf("bad patch:\n%s", text)
 			}
+			if runtime.GOOS == "windows" && strings.Contains(tc.path, "\"") {
+				return
+			}
 			root := t.TempDir()
 			if tc.oldMode != "" {
 				if err := os.WriteFile(filepath.Join(root, tc.path), []byte(tc.before), 0644); err != nil {
@@ -76,7 +80,7 @@ func TestGitPatchMetadataAndApplication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if (st.Mode()&0111 != 0) != (tc.newMode == "exec") {
+			if runtime.GOOS != "windows" && (st.Mode()&0111 != 0) != (tc.newMode == "exec") {
 				t.Fatalf("wrong patched mode: %v", st.Mode())
 			}
 		})
