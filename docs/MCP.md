@@ -32,6 +32,10 @@ lacks an object, run `crease fetch --full` separately before retrying.
 
 | Tool | Arguments and behavior |
 | --- | --- |
+| `crease_context` | Start with a bounded handoff. Optionally supply up to 32 `paths`, a `since` boundary and a `limit` of 1 to 50 rows per section. |
+| `crease_blame` | Send `path`, `start` and optionally `end` and `ref`. Lines are one-based and inclusive. Set `history: true` to follow replacements with an optional `limit`. |
+| `crease_hunks` | List selectable edit IDs and patches for one tracked `path`. |
+| `crease_replay_preview` | Supply `operation` (cherry-pick or revert) and a `ref`. Optionally request a `patch` and choose the `mainline` parent for merges. Apply reviewed plans with the CLI. |
 | `crease_status` | Inspect branch, HEAD, tracked changes, conflicts and cached upstream divergence. |
 | `crease_branches` | List local branches and cached remote refs. |
 | `crease_log` | Start from `ref` (default HEAD). Pass the returned `next` as `ref` for the next page. |
@@ -61,6 +65,10 @@ Append `--write` after `mcp` in the launch arguments to enable guarded commits a
 4. Call `crease_commit` with the same `paths`, the returned `plan` and a
    `message`. Omitting `paths` in both calls selects all tracked changes.
    If a plan is stale, preview and review the new result before retrying.
+
+For mixed edits in a file, inspect `crease_hunks` first. Pass exactly one file
+in `paths` and the same selected IDs in `hunks` to both `crease_commit_preview`
+and `crease_commit`. Any edit to the working file invalidates its IDs.
 
 The plan guards against intervening changes. It does not establish human
 approval. Use the client's confirmation controls for that.
