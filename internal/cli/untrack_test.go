@@ -13,14 +13,6 @@ import (
 	"crease/internal/workspace"
 )
 
-func putMode(t *testing.T, root, rel, body string, mode os.FileMode) {
-	t.Helper()
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	must(t, os.MkdirAll(filepath.Dir(full), 0755))
-	must(t, os.WriteFile(full, []byte(body), mode))
-	must(t, os.Chmod(full, mode))
-}
-
 func assertWorkingFile(t *testing.T, root, rel, wantBody string, wantMode os.FileMode) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -50,7 +42,7 @@ func parsePorcelainZ(t *testing.T, out string) []string {
 	return strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
 }
 
-func runCLI(args ...string) (string, error) {
+func runUntrackCLI(args ...string) (string, error) {
 	var out, stderr bytes.Buffer
 	err := cli.Run(args, strings.NewReader(""), &out, &stderr, "test")
 	return out.String(), err
@@ -58,7 +50,7 @@ func runCLI(args ...string) (string, error) {
 
 func okCLI(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := runCLI(args...)
+	out, err := runUntrackCLI(args...)
 	must(t, err)
 	return out
 }
@@ -288,7 +280,7 @@ func TestUntrackAndRmCachedMultiDescendantWildcardsAndExactFile(t *testing.T) {
 			must(t, os.WriteFile(outside, []byte("x"), 0644))
 			must(t, os.Symlink(outside, filepath.Join(root, "link")))
 			for _, bad := range []string{"../outside", ".crease", "link", "."} {
-				if _, err := runCLI(cmd.args(bad)...); err == nil {
+				if _, err := runUntrackCLI(cmd.args(bad)...); err == nil {
 					t.Fatalf("%s accepted invalid path %q", cmd.name, bad)
 				}
 			}
