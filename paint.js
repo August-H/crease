@@ -89,10 +89,28 @@ function rename(){
   ask('Rename layer','<label>Name <input name="name" required maxlength="60"></label>',v=>{layers[at].name=v.name;record('Rename layer')},'Rename')
   form.elements.name.value=layers[at].name;form.elements.name.select()
 }
-function add(){make('Layer '+(layers.length+1));record('New layer','plus');$('layers').firstChild.scrollIntoView({block:'nearest'})}
+function canAdd(){
+  try{check(W,H,layers.length+1);return true}catch(e){toast(e.message);return false}
+}
+async function importLayer(){
+  if(!canAdd())return
+  const input=document.createElement('input');input.type='file';input.accept='image/*'
+  input.onchange=async()=>{
+    const f=input.files[0];if(!f)return
+    try{
+      const a=await createImageBitmap(f)
+      if(!canAdd()){a.close();return}
+      const z=Math.min(1,W/a.width,H/a.height),w=Math.round(a.width*z),h=Math.round(a.height*z)
+      make(f.name).drawImage(a,Math.floor((W-w)/2),Math.floor((H-h)/2),w,h)
+      a.close();selection=null;record('Import layer','image');choose('Move')
+    }catch{toast('Could not import that image.')}
+  }
+  input.click()
+}
+function add(){if(!canAdd())return;make('Layer '+(layers.length+1));record('New layer','plus');$('layers').firstChild.scrollIntoView({block:'nearest'})}
 $('add').onclick=add
 $('remove').onclick=()=>{if(layers.length>1){layers.splice(at,1);at=Math.max(0,at-1);record('Delete layer','trash-2')}}
-$('duplicate').onclick=()=>{const l=layers[at];layers.splice(++at,0,{...l,name:l.name+' copy'});record('Duplicate layer','copy')}
+$('duplicate').onclick=()=>{if(!canAdd())return;const l=layers[at];layers.splice(++at,0,{...l,name:l.name+' copy'});record('Duplicate layer','copy')}
 $('merge').onclick=()=>{if(!at)return;const a=canvas();composite(a.getContext('2d'),layers.slice(at-1,at+1));layers.splice(at-1,2,{bitmap:a,name:layers[at-1].name,visible:true,alpha:1,mode:'source-over'});at--;record('Merge down')}
 for(const [id,delta] of [['up',1],['down',-1]])$(id).onclick=()=>{const n=at+delta;if(layers[n]){[layers[n],layers[at]]=[layers[at],layers[n]];at=n;record('Reorder layers')}}
 $('alpha').onchange=e=>{layers[at].alpha=Math.min(100,Math.max(0,+e.target.value))/100;record('Layer opacity')}
@@ -123,10 +141,31 @@ function transform(label,w,h,draw){
   }
   W=w;H=h;selection=null;record(label,'scaling');fit()
 }
-function resize(){ask('Resize image',dims(),v=>transform('Resize image',+v.w,+v.h,(c,a)=>c.drawImage(a,0,0,+v.w,+v.h)),'Resize')}
+function resize(){
+  ask('Resize image',dims()+'<label>Keep aspect ratio<input type="checkbox" name="ratio" checked></label>',v=>transform('Resize image',+v.w,+v.h,(c,a)=>c.drawImage(a,0,0,+v.w,+v.h)),'Resize')
+  const {w,h,ratio}=form.elements
+  w.oninput=()=>{if(ratio.checked)h.value=Math.max(1,Math.round(+w.value*H/W))}
+  h.oninput=()=>{if(ratio.checked)w.value=Math.max(1,Math.round(+h.value*W/H))}
+  ratio.onchange=w.oninput
+}
 function crop(){
   if(!selection)return choose('Crop')
   const {x,y,w,h}=selection;transform('Crop',w,h,(c,a)=>c.drawImage(a,-x,-y));choose('Select')
+}
+function autoLevel(){
+  const {x,y,w,h}=area(),a=copy(layers[at].bitmap),c=a.getContext('2d'),pixels=c.getImageData(x,y,w,h)
+  const v=pixels.data,hist=new Uint32Array(256)
+  let count=0
+  for(let i=0;i<v.length;i+=4)if(v[i+3]){
+    const lum=Math.round(.2126*v[i]+.7152*v[i+1]+.0722*v[i+2]);hist[lum]++;count++
+  }
+  if(!count)return toast('No visible pixels in this area')
+  let lo=0,hi=255,left=0,right=0
+  while(lo<255&&(left+hist[lo])<=count*.005)left+=hist[lo++]
+  while(hi>0&&(right+hist[hi])<=count*.005)right+=hist[hi--]
+  if(hi<=lo)return toast('No tonal range to adjust')
+  for(let i=0;i<v.length;i+=4)for(let j=0;j<3;j++)v[i+j]=(v[i+j]-lo)*255/(hi-lo)
+  c.putImageData(pixels,x,y);layers[at].bitmap=a;record('Auto levels','sun-medium')
 }
 function invert(){
   const {x,y,w,h}=area(),a=copy(layers[at].bitmap),c=a.getContext('2d'),pixels=c.getImageData(x,y,w,h)
@@ -193,6 +232,7 @@ function copyArea(cut=false){
   if(cut)clearArea();else toast('Copied to Pigment clipboard')
 }
 function paste(){
+  if(!canAdd())return
   if(!clip)return toast('Copy pixels first')
   const {a,x,y}=clip;make('Pasted pixels').drawImage(a,x<W?x:0,y<H?y:0);selection=null;record('Paste','copy');choose('Move')
 }
@@ -326,6 +366,7 @@ stage.onpointerdown=e=>{
   closeMenu()
   const p=pos(e),{x,y}=p,l=layers[at],right=e.button===2,color=right?back.value:front.value
   const pan=space||tool==='Hand'||e.button===1
+  if(document.activeElement.matches('input,select'))document.activeElement.blur()
   if(!pan&&(x<0||x>=W||y<0||y>=H))return
   if(!pan&&tool==='Zoom')return zoom(scale*(right?.8:1.25),p.u,p.v)
   if(!pan&&tool==='Picker'){
@@ -420,11 +461,11 @@ const click=id=>()=>$(id).click()
 const menus={
  File:[['New…',newDoc,'Ctrl N'],['Open…',openFile,'Ctrl O'],['Open sample',()=>guard(sample)],['Save project',save,'Ctrl S'],['Export image…',exportImage,'Ctrl Shift S']],
  Edit:[['Undo',click('undo'),'Ctrl Z'],['Redo',click('redo'),'Ctrl Y'],['Cut',()=>copyArea(true),'Ctrl X'],['Copy',()=>copyArea(),'Ctrl C'],['Paste as layer',paste,'Ctrl V'],['Select all',allPixels,'Ctrl A'],['Deselect',deselect,'Esc'],['Clear',clearArea,'Del']],
- Image:[['Resize…',resize],['Crop to selection',crop],['Rotate 90° clockwise',()=>transform('Rotate',H,W,(c,a)=>{c.translate(H,0);c.rotate(Math.PI/2);c.drawImage(a,0,0)})],['Flip horizontal',()=>flip(true)],['Flip vertical',()=>flip(false)],['Flatten',()=>{const a=copy(image);layers=[];at=-1;make('Background').drawImage(a,0,0);record('Flatten')}]],
- Layers:[['New layer',add],['Rename…',rename],['Duplicate',click('duplicate')],['Merge down',click('merge')],['Delete',click('remove')]],
- Adjustments:[['Brightness…',()=>adjust('Brightness',n=>'brightness('+n+'%)',0,200,120)],['Contrast…',()=>adjust('Contrast',n=>'contrast('+n+'%)',0,300,130)],['Saturation…',()=>adjust('Saturation',n=>'saturate('+n+'%)',0,300,150)],['Hue…',()=>adjust('Hue',n=>'hue-rotate('+n+'deg)',-180,180,90)],['Black and white',()=>effect('Black and white','grayscale(1)')],['Invert colors',invert]],
+ Image:[['Resize…',resize],['Crop to selection',crop],['Rotate 90° clockwise',()=>transform('Rotate',H,W,(c,a)=>{c.translate(H,0);c.rotate(Math.PI/2);c.drawImage(a,0,0)})],['Rotate 90° counterclockwise',()=>transform('Rotate',H,W,(c,a)=>{c.translate(0,W);c.rotate(-Math.PI/2);c.drawImage(a,0,0)})],['Flip horizontal',()=>flip(true)],['Flip vertical',()=>flip(false)],['Flatten',()=>{const a=copy(image);layers=[];at=-1;make('Background').drawImage(a,0,0);record('Flatten')}]],
+ Layers:[['New layer',add],['Import from file…',importLayer],['Rename…',rename],['Duplicate',click('duplicate')],['Merge down',click('merge')],['Delete',click('remove')]],
+ Adjustments:[['Auto levels',autoLevel],['Brightness…',()=>adjust('Brightness',n=>'brightness('+n+'%)',0,200,120)],['Contrast…',()=>adjust('Contrast',n=>'contrast('+n+'%)',0,300,130)],['Saturation…',()=>adjust('Saturation',n=>'saturate('+n+'%)',0,300,150)],['Hue…',()=>adjust('Hue',n=>'hue-rotate('+n+'deg)',-180,180,90)],['Black and white',()=>effect('Black and white','grayscale(1)')],['Invert colors',invert]],
  Effects:[['Gaussian blur…',()=>adjust('Gaussian blur',n=>'blur('+n+'px)',1,50,5)],['Sepia',()=>effect('Sepia','sepia(1)')],['Soft glow',()=>effect('Soft glow','blur(2px) brightness(1.1) saturate(1.3)')]],
- Help:[['How to use Pigment',()=>ask('Pigment shortcuts','<p>Hover over a tool to see its shortcut. Right-click to use the secondary color. X swaps colors, D resets them.</p><p>Drag to select pixels, then use Move, Crop or Delete. Double-click an active layer to rename it.</p><p>Scroll to zoom. Hold Space to pan. Press 0 to fit.</p><p>Save a .pigment project to keep layers. Export combines visible layers. Files stay on this device.</p>')],['Crease history',versions]]
+ Help:[['How to use Pigment',()=>ask('Pigment shortcuts','<p>Hover over a tool to see its shortcut. Right-click to use the secondary color. X swaps colors, D resets them. Use [ and ] to change brush size.</p><p>Drag to select pixels, then use Move, Crop or Delete. Double-click an active layer to rename it.</p><p>Scroll to zoom. Hold Space to pan. Press 0 to fit.</p><p>Save a .pigment project to keep layers. Export combines visible layers. Files stay on this device.</p>')],['Crease history',versions]]
 }
 let menu
 function closeMenu(){menu?.remove();menu=null}
@@ -450,10 +491,14 @@ document.addEventListener('keydown',e=>{
     const fn={z:click(e.shiftKey?'redo':'undo'),y:click('redo'),a:allPixels,c:()=>copyArea(),x:()=>copyArea(true),v:clip?paste:null,s:e.shiftKey?exportImage:save,o:openFile,n:newDoc,d:deselect}[k]
     if(fn){e.preventDefault();fn()}return
   }
-  if(k===' '){space=true;e.preventDefault()}
+  if(k===' '){space=true;e.preventDefault();return}
   if(k==='escape'){closeMenu();deselect()}
   if(k==='delete'||k==='backspace')clearArea()
   if(k==='enter'&&tool==='Crop'&&selection)crop()
+  if((k==='['||k===']')&&(isStroke()||shape()||tool==='Text'||tool==='Line')){
+    size=Math.min(240,Math.max(1,size+(k===']'?1:-1)*Math.max(1,Math.round(size*.1))))
+    choose(tool)
+  }
   if(k==='0')fit()
   if(k==='x')$('swap').click()
   if(k==='d')$('reset').click()
