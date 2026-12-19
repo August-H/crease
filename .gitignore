@@ -5,3 +5,6 @@ coverage.out
 __pycache__/
 /deploy/local/
 /docs/benchmarks/
+
+# Local Crease dogfood workspace, test fixtures, and issue notes
+/.paint-demo/

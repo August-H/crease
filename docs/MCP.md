@@ -38,7 +38,7 @@ lacks an object, run `crease fetch --full` separately before retrying.
 | `crease_replay_preview` | Supply `operation` (cherry-pick or revert) and a `ref`. Optionally request a `patch` and choose the `mainline` parent for merges. Apply reviewed plans with the CLI. |
 | `crease_status` | Inspect branch, HEAD, tracked changes, conflicts and cached upstream divergence. |
 | `crease_branches` | List local branches and cached remote refs. |
-| `crease_log` | Start from `ref` (default HEAD). Pass the returned `next` as `ref` for the next page. |
+| `crease_log` | Start from `ref` (default HEAD). Set `full_history` to true to include merged commits. Pass the returned `next` as `ref` with the same history mode for the next page. |
 | `crease_reflog` | Inspect branch movements, optionally filtered by `branch`. Both history tools accept `limit` from 1 to 100, default 20. |
 | `crease_show` | Inspect a commit and its first-parent changes, optionally at `ref`. |
 | `crease_read_file` | Supply `path` and optionally `ref`, byte `offset` and `length` (default 65536, maximum 131072). |

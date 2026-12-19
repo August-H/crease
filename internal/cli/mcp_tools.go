@@ -82,7 +82,7 @@ func mcpTools(write, worktrees, land bool) []mcpTool {
 	add("replay_preview", "Preview one cherry-pick or revert. This never changes history or the working tree.", false, fields{"operation": str("cherry-pick or revert", 11), "ref": ref, "mainline": count("Parent number for a merge.", 1, 2), "patch": {Type: "boolean", Description: "Include the proposed patch."}}, "operation", "ref")
 	add("status", "Inspect workspace changes, HEAD, sparse paths, merge conflicts and cached upstream divergence.", false, fields{})
 	add("branches", "List local branches and cached remote references.", false, fields{})
-	add("log", "Read a first-parent history page. Pass next as ref to continue.", false, fields{"ref": ref, "limit": limit})
+	add("log", "Read commit history. Pass next as ref with the same full_history setting to continue.", false, fields{"ref": ref, "limit": limit, "full_history": {Type: "boolean", Description: "Include merged commits. Defaults to first-parent history."}})
 	add("reflog", "Inspect recent local branch movements, including deleted branches.", false, fields{"branch": branch, "limit": limit})
 	add("show", "Inspect a commit and its changes against its first parent.", false, fields{"ref": ref})
 	add("read_file", "Read one cached file at a revision. Returns a byte range as UTF-8 or base64. Use the returned commit ID for subsequent ranges.", false, fields{
@@ -256,7 +256,11 @@ func (a *app) callMCPTool(w *workspace.Workspace, name string, arg mcpArguments,
 	case "crease_branches":
 		return a.branchJSON(w)
 	case "crease_log":
-		return a.logJSONForRef(w, ref, arg.count("limit", 20))
+		walk, err := startHistory(w, ref, arg["full_history"] == true)
+		if err != nil {
+			return err
+		}
+		return a.logJSON(w, walk, arg.count("limit", 20))
 	case "crease_reflog":
 		args := []string{"--json", "-n", strconv.Itoa(arg.count("limit", 20))}
 		if b := arg.str("branch"); b != "" {
@@ -316,14 +320,6 @@ func (a *app) callMCPTool(w *workspace.Workspace, name string, arg mcpArguments,
 		return a.worktreeCollect(w, args)
 	}
 	return errors.New("unknown tool")
-}
-
-func (a *app) logJSONForRef(w *workspace.Workspace, ref string, limit int) error {
-	head, err := resolve(w, ref)
-	if err != nil {
-		return err
-	}
-	return a.logJSON(w, head, limit)
 }
 
 func (a *app) mcpTrack(w *workspace.Workspace, arg mcpArguments) error {

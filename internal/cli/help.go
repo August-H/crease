@@ -19,7 +19,7 @@ var usages = map[string]string{
 	"status":     "status [-sb] [--porcelain[=v1]] [-z] | --json",
 	"commit":     "commit [-a|--all] [-q|--json] (-m MESSAGE | --dry-run [--patch]) [--expect-branch NAME] [--expect-head ID|unborn] [--expect-tree ID] [--expect-plan ID] [--hunk ID ...] [-- PATH...]\n\nUse hunks -- FILE to review IDs. Repeat --hunk ID with one file after --.",
 	"checkpoint": "checkpoint save [-m MESSAGE] [--json]\n       crease checkpoint list [--json]\n       crease checkpoint restore ID [--force] [--json]\n\nRestore requires the same branch, HEAD and sparse paths. --force discards current tracked changes.",
-	"log":        "log [--oneline|--json] [--decorate|--no-decorate] [-n COUNT] [REF]",
+	"log":        "log [--full-history] [--oneline|--json] [--decorate|--no-decorate] [-n COUNT] [REF]",
 	"diff":       "diff [--stat|--name-only|--name-status|--json] [--exit-code] [REF [REF]] [-- PATH...]",
 	"show":       "show [--json] [REF] | REF:PATH",
 	"branch":     "branch [-v|--json] | NAME [START-POINT] | -m [OLD] NEW | -d|-D NAME",

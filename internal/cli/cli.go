@@ -43,7 +43,7 @@ Local commands:
   checkpoint save|list|restore     Save or restore local tracked work
   worktree add -b NAME DIR [REF]   Start an isolated local checkout
   worktree collect DIR             Import commits into a review branch
-  log [--oneline|--json] [-n N]    Show first-parent history
+  log [--oneline|--json] [-n N]    Show first-parent history, or use --full-history for merged work
   show [--json] [REF] | REF:PATH   Inspect a commit or read a file at a revision
   diff [REF [REF]] [-- PATH...]    Compare revisions or the workspace
   branch [-v|--json] [NAME [REF]]  List branches or create one
@@ -666,33 +666,35 @@ func (a *app) log(w *workspace.Workspace, args []string) error {
 	oneline := f.Bool("oneline", false, "show short commit IDs and subjects")
 	decorate := f.Bool("decorate", false, "show HEAD and the current branch")
 	noDecorate := f.Bool("no-decorate", false, "omit decorations")
+	full := f.Bool("full-history", false, "include all reachable commits")
 	asJSON := f.Bool("json", false, "print a page of commit metadata")
 	if e := parse(f, args); e != nil {
 		return e
 	}
 	if f.NArg() > 1 || *n < 1 || *n > 10000 || (*asJSON && (*oneline || *decorate || *noDecorate)) {
-		return errors.New("usage: crease log [--oneline|--json] [-n COUNT] [REF]")
+		return errors.New("usage: crease " + usages["log"])
 	}
 	ref := "HEAD"
 	if f.NArg() == 1 {
 		ref = f.Arg(0)
 	}
-	head, e := resolve(w, ref)
+	walk, e := startHistory(w, ref, *full)
 	if e != nil {
 		return e
 	}
 	if *asJSON {
-		return a.logJSON(w, head, *n)
+		return a.logJSON(w, walk, *n)
 	}
 	current, e := w.Head()
 	if e != nil {
 		return e
 	}
-	for i := 0; i < *n && head != ""; i++ {
-		c, e := w.Store.Commit(head)
+	for i := 0; i < *n && walk.head != ""; i++ {
+		entry, e := walk.next(w)
 		if e != nil {
 			return e
 		}
+		head, c := entry.ID, entry.Commit
 		decoration := ""
 		if *decorate && !*noDecorate && head == current {
 			decoration = " (HEAD -> " + w.Branch() + ")"
@@ -705,10 +707,6 @@ func (a *app) log(w *workspace.Workspace, args []string) error {
 				text = strings.Replace(text, "commit "+head+"\n", "commit "+head+decoration+"\n", 1)
 			}
 			fmt.Fprint(a.out, text)
-		}
-		head = ""
-		if len(c.Parents) > 0 {
-			head = c.Parents[0]
 		}
 	}
 	return nil
