@@ -38,6 +38,7 @@ func quotePath(s string) string {
 
 func (a *app) status(w *workspace.Workspace, args []string) error {
 	f := a.flags("status")
+	asJSON := f.Bool("json", false, "show structured workspace state")
 	shortOutput := f.Bool("short", false, "show short status")
 	f.BoolVar(shortOutput, "s", false, "show short status")
 	branch := f.Bool("branch", false, "include the branch in short status")
@@ -54,8 +55,9 @@ func (a *app) status(w *workspace.Workspace, args []string) error {
 	if err := parse(f, args); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || (*porcelain != "" && *porcelain != "v1" && *porcelain != "1") {
-		return errors.New("usage: crease status [-sb] [--porcelain[=v1]] [-z]")
+	if f.NArg() != 0 || (*porcelain != "" && *porcelain != "v1" && *porcelain != "1") ||
+		(*asJSON && (*shortOutput || *branch || *zero || *porcelain != "")) {
+		return errors.New("usage: crease status [--json | [-sb] [--porcelain[=v1]] [-z]]")
 	}
 	changes, err := w.Status()
 	if err != nil {
@@ -64,6 +66,9 @@ func (a *app) status(w *workspace.Workspace, args []string) error {
 	head, err := w.Head()
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return a.statusJSON(w, head, changes)
 	}
 	if *shortOutput || *porcelain != "" || *zero {
 		end := "\n"
@@ -148,15 +153,30 @@ func (a *app) commit(w *workspace.Workspace, args []string) error {
 	f.BoolVar(all, "all", false, "include all tracked changes")
 	quiet := f.Bool("q", false, "suppress the summary")
 	f.BoolVar(quiet, "quiet", false, "suppress the summary")
-	if err := parse(f, args); err != nil {
+	asJSON := f.Bool("json", false, "print the published commit as JSON")
+	var guard workspace.CommitGuard
+	addRefGuards(f, w)
+	expectID(f, "expect-tree", &guard.Tree)
+	expectID(f, "expect-plan", &guard.Plan)
+	patch := f.Bool("patch", false, "include the unified diff in a commit preview")
+	dryRun := f.Bool("dry-run", false, "preview the exact tracked snapshot without committing")
+	var paths []string
+	if err := parsePaths(f, args, &paths); err != nil {
 		return err
 	}
-	if f.NArg() != 0 {
-		return errors.New("usage: crease commit [-a] [-q] -m MESSAGE")
+	if f.NArg() != 0 || (*all && paths != nil) || (*quiet && (*asJSON || *dryRun)) || (*patch && !*dryRun) {
+		return errors.New("usage: crease " + usages["commit"])
 	}
-	id, err := w.Commit(*message, a.author(w), nil)
+	paths, err := w.ProjectPaths(a.cwd, paths)
 	if err != nil {
-		if err.Error() == "nothing to commit" {
+		return err
+	}
+	if *dryRun {
+		return a.previewCommit(w, paths, guard, *asJSON, *patch)
+	}
+	id, err := w.CommitPaths(*message, a.author(w), paths, guard)
+	if err != nil {
+		if !*asJSON && err.Error() == "nothing to commit" {
 			if !*quiet {
 				if e := a.status(w, nil); e != nil {
 					return e
@@ -165,6 +185,13 @@ func (a *app) commit(w *workspace.Workspace, args []string) error {
 			return &ExitError{Message: err.Error()}
 		}
 		return err
+	}
+	if *asJSON {
+		c, err := w.Store.Commit(id)
+		if err != nil {
+			return fmt.Errorf("commit %s published but could not be read: %w", id, err)
+		}
+		return writeJSON(a.out, map[string]any{"id": id, "branch": w.Branch(), "tree": c.Tree, "parents": c.Parents})
 	}
 	if !*quiet {
 		a.commitSummary(w, id, *message)

@@ -36,6 +36,14 @@ SQLite databases use schema version 1, WAL journaling, FULL synchronization, for
 
 Schema definitions are identified by SHA-256 in `schema_definitions` and applied once per definition. Workspace tracking insert/delete triggers advance a generation counter in the same transaction. That counter invalidates cached tracked-path lists, including after writes by an older client.
 
+## Local review and recovery
+
+A commit preview computes the normal tree IDs without publishing objects. The plan ID binds the branch, tree and ordered parents. Commit verifies the plan against the same snapshot it publishes under the workspace lock. This check does not reserve files or prevent later edits.
+
+The additive SQLite `checkpoints` table maps a local integer ID to metadata, a snapshot commit and tracking exceptions. Snapshot objects are flushed before row publication. Restores include the checkpoint ID in the checkout journal and restore tracking without moving a branch. Pending merge metadata can include the original conflict paths. Complete interrupted operations with the same or a newer binary before changing versions.
+
+An isolated worktree is a separate repository with `worktree.base` and `worktree.branch` in its local configuration. Collection copies missing reachable objects past the shared base and flushes them before publishing the review ref and movement in one SQLite transaction. No shared pack directory or new SSH operation is required.
+
 ## Disposable local indexes
 
 These indexes are hints, written by atomic replacement without durability flushes. Missing, corrupt, stale, or unsupported indexes cause reconstruction from authoritative data. Object and reference publication never relies on a cache write succeeding.

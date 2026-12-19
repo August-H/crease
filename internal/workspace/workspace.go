@@ -24,6 +24,7 @@ const schema = `
 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS branches (name TEXT PRIMARY KEY, head TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tracked (path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, info BLOB NOT NULL, snapshot TEXT NOT NULL, tracking BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_refs (name TEXT PRIMARY KEY, head TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS fetched_heads (head TEXT PRIMARY KEY, full INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS movements (id INTEGER PRIMARY KEY, branch TEXT NOT NULL, old TEXT, head TEXT, time TEXT NOT NULL);
@@ -65,19 +66,22 @@ type Change struct {
 	Path string
 }
 type Journal struct {
-	From   objectstore.Snapshot `json:"from"`
-	To     objectstore.Snapshot `json:"to"`
-	Full   objectstore.Snapshot `json:"full"`
-	Branch string               `json:"branch"`
-	Head   string               `json:"head"`
-	Move   bool                 `json:"move"`
-	Sparse []string             `json:"sparse"`
-	Merge  *MergeState          `json:"merge,omitempty"`
+	Checkpoint int64                `json:"checkpoint,omitempty"`
+	From       objectstore.Snapshot `json:"from"`
+	To         objectstore.Snapshot `json:"to"`
+	Full       objectstore.Snapshot `json:"full"`
+	Branch     string               `json:"branch"`
+	Head       string               `json:"head"`
+	Move       bool                 `json:"move"`
+	Sparse     []string             `json:"sparse"`
+	Merge      *MergeState          `json:"merge,omitempty"`
 }
 type MergeState struct {
 	Branch, Head, Other, Ref string
 	Pending                  string
 	Sparse                   []string
+	// Original conflict paths, even after manual edits. Absent in older workspaces.
+	Conflicts []string `json:",omitempty"`
 }
 
 func (w *Workspace) validateMergeState(m MergeState) error {
@@ -85,6 +89,11 @@ func (w *Workspace) validateMergeState(m MergeState) error {
 		return errors.New("invalid pending merge")
 	}
 	for _, p := range m.Sparse {
+		if !model.ValidPath(p) {
+			return errors.New("invalid pending merge")
+		}
+	}
+	for _, p := range m.Conflicts {
 		if !model.ValidPath(p) {
 			return errors.New("invalid pending merge")
 		}
@@ -743,7 +752,13 @@ func (w *Workspace) Status() ([]Change, error) {
 			out = append(out, Change{"?", p})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	// Untracking a file can emit both D and ? for a path. Keep D first.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path == out[j].Path {
+			return out[i].Code != "?" && out[j].Code == "?"
+		}
+		return out[i].Path < out[j].Path
+	})
 	return out, nil
 }
 func (w *Workspace) Clean() error {
@@ -759,6 +774,16 @@ func (w *Workspace) Clean() error {
 	return nil
 }
 func (w *Workspace) Commit(message, author string, parents []string) (string, error) {
+	return w.commit(message, author, parents, nil, CommitGuard{})
+}
+
+// CommitPaths commits only selected tracked changes. Nil paths selects all
+// tracked changes, including the resolution of a pending merge.
+func (w *Workspace) CommitPaths(message, author string, paths []string, guard CommitGuard) (string, error) {
+	return w.commit(message, author, nil, paths, guard)
+}
+
+func (w *Workspace) commit(message, author string, parents, paths []string, guard CommitGuard) (string, error) {
 	if e := w.Ready(); e != nil {
 		return "", e
 	}
@@ -774,6 +799,9 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 		return "", e
 	}
 	if pending != nil {
+		if paths != nil {
+			return "", errors.New("cannot commit selected paths during a pending merge")
+		}
 		if pending.Branch != w.Branch() {
 			return "", errors.New("pending merge belongs to a different branch")
 		}
@@ -800,7 +828,13 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 			parents = []string{head, pending.Other}
 		}
 	}
-	snapshot, e := w.Snapshot()
+	var snapshot objectstore.Snapshot
+	var removed []string
+	if paths == nil {
+		snapshot, e = w.Snapshot()
+	} else {
+		snapshot, removed, e = w.scopedSnapshot(head, paths, true)
+	}
 	if e != nil {
 		return "", e
 	}
@@ -816,6 +850,9 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 		return "", e
 	}
 	changes := objectstore.FileChanges(base, snapshot)
+	if paths != nil && len(changes) == 0 {
+		return "", errors.New("nothing to commit in selected paths")
+	}
 	root := ""
 	if treeBase != "" {
 		cm, err := w.Store.Commit(treeBase)
@@ -834,6 +871,10 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 			parents = append(parents, head)
 		}
 	}
+	branch := w.Branch()
+	if err := guard.Check(branch, parents, tree); err != nil {
+		return "", err
+	}
 	if head != "" && len(parents) < 2 {
 		old, e := w.Store.Commit(head)
 		if e != nil {
@@ -850,20 +891,35 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 	if e = w.Store.Flush(); e != nil {
 		return "", e
 	}
-	branch := w.Branch()
 	tx, e := w.DB.Begin()
 	if e != nil {
 		return "", e
 	}
 	defer tx.Rollback()
-	if _, e = tx.Exec(`UPDATE branches SET head=? WHERE name=? AND head=?`, id, branch, head); e != nil {
+	result, e := tx.Exec(`UPDATE branches SET head=? WHERE name=? AND head=?`, id, branch, head)
+	if e != nil {
 		return "", e
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return "", err
+	} else if n != 1 {
+		return "", errors.New("branch changed during commit")
 	}
 	if _, e = tx.Exec(`INSERT INTO movements(branch,old,head,time) VALUES (?,?,?,?)`, branch, head, id, time.Now().UTC().Format(time.RFC3339Nano)); e != nil {
 		return "", e
 	}
-	if e = replaceTracked(tx, snapshot); e != nil {
-		return "", e
+	if paths == nil {
+		if e = replaceTracked(tx, snapshot); e != nil {
+			return "", e
+		}
+	} else {
+		// Scoped commits never change tracking outside the selection. All
+		// additions are already tracked, so only deletions need a write.
+		for _, p := range removed {
+			if _, e = tx.Exec(`DELETE FROM tracked WHERE path=?`, p); e != nil {
+				return "", e
+			}
+		}
 	}
 	if e = tx.Commit(); e != nil {
 		return "", e
@@ -968,14 +1024,14 @@ func (w *Workspace) Switch(name string) error {
 }
 
 func (w *Workspace) StartMerge(m MergeState, sparse []string) error {
-	return w.checkout(m.Branch, m.Pending, false, false, sparse, &m)
+	return w.checkout(m.Branch, m.Pending, false, false, sparse, &m, 0)
 }
 
 func (w *Workspace) Checkout(branch, head string, move, force bool, sparse []string) error {
-	return w.checkout(branch, head, move, force, sparse, nil)
+	return w.checkout(branch, head, move, force, sparse, nil, 0)
 }
 
-func (w *Workspace) checkout(branch, head string, move, force bool, sparse []string, merge *MergeState) error {
+func (w *Workspace) checkout(branch, head string, move, force bool, sparse []string, merge *MergeState, checkpoint int64) error {
 	if e := w.Ready(); e != nil {
 		return e
 	}
@@ -1021,29 +1077,25 @@ func (w *Workspace) checkout(branch, head string, move, force bool, sparse []str
 	if e != nil {
 		return e
 	}
-	j := Journal{From: visible(from, w.Sparse()), To: visible(full, sparse), Full: full, Branch: branch, Head: head, Move: move, Sparse: sparse, Merge: merge}
-	if e = checkSnapshotCollisions(j.From); e != nil {
-		return e
-	}
-	if e = checkSnapshotCollisions(j.To); e != nil {
-		return e
-	}
-	if e = checkSnapshotCollisions(j.Full); e != nil {
-		return e
-	}
-	removedFiles := removedSet(j.From, j.To)
-	for p := range j.From {
-		if e := w.checkFromPath(p, j.To, false); e != nil {
-			return e
+	j := Journal{From: visible(from, w.Sparse()), To: visible(full, sparse), Full: full, Branch: branch, Head: head, Move: move, Sparse: sparse, Merge: merge, Checkpoint: checkpoint}
+	if j.Checkpoint != 0 {
+		tracked, err := w.checkpointPaths(j)
+		if err != nil {
+			return err
+		}
+		// A path added since save may have held private, untracked work at
+		// that point. Restore its tracking state without deleting its bytes.
+		// Exclude it before checking for collisions and persisting the journal.
+		for p := range j.From {
+			if _, ok := tracked[p]; !ok {
+				delete(j.From, p)
+			}
 		}
 	}
-	for p, f := range j.To {
-		if !model.ValidPath(p) || !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
-			return errors.New("invalid checkout entry")
-		}
-		if e := w.checkTargetPath(p, j.From, removedFiles, false); e != nil {
-			return e
-		}
+	if e = w.checkCheckoutPaths(j); e != nil {
+		return e
+	}
+	for _, f := range j.To {
 		o, e := w.Store.Get(f.ID)
 		if e != nil {
 			return e
@@ -1069,6 +1121,42 @@ func (w *Workspace) checkout(branch, head string, move, force bool, sparse []str
 	}
 	return w.apply(j, false)
 }
+
+// PreviewCheckout checks the same filesystem obstacles as a real checkout.
+// Its target may include synthesized blobs that only exist as preview IDs.
+func (w *Workspace) PreviewCheckout(from, target objectstore.Snapshot, sparse []string) error {
+	return w.checkCheckoutPaths(Journal{
+		From: visible(from, w.Sparse()), To: visible(target, sparse), Full: target,
+	})
+}
+
+func (w *Workspace) checkCheckoutPaths(j Journal) error {
+	if e := checkSnapshotCollisions(j.From); e != nil {
+		return e
+	}
+	if e := checkSnapshotCollisions(j.To); e != nil {
+		return e
+	}
+	if e := checkSnapshotCollisions(j.Full); e != nil {
+		return e
+	}
+	removedFiles := removedSet(j.From, j.To)
+	for p := range j.From {
+		if e := w.checkFromPath(p, j.To, false); e != nil {
+			return e
+		}
+	}
+	for p, f := range j.To {
+		if !model.ValidPath(p) || !model.ValidID(f.ID) || (f.Mode != "file" && f.Mode != "exec") {
+			return errors.New("invalid checkout entry")
+		}
+		if e := w.checkTargetPath(p, j.From, removedFiles, false); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 func (w *Workspace) Recover() error {
 	b, e := os.ReadFile(filepath.Join(w.Root, ".crease", "journal.json"))
 	if e != nil {
@@ -1112,6 +1200,13 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 	}
 	if !maps.Equal(full, j.Full) || !maps.Equal(visible(full, j.Sparse), j.To) {
 		return errors.New("operation journal does not match its commit")
+	}
+	tracked := j.Full
+	if j.Checkpoint != 0 {
+		tracked, e = w.checkpointPaths(j)
+		if e != nil {
+			return e
+		}
 	}
 	for _, s := range []objectstore.Snapshot{j.From, j.To, j.Full} {
 		if e := checkSnapshotCollisions(s); e != nil {
@@ -1252,12 +1347,16 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 			}
 		}
 	}
-	return w.finishCheckout(j)
+	return w.publishCheckout(j, tracked)
 }
 
-// finishCheckout publishes metadata only after working files are durable. Both
-// ordinary journal replay and the fresh-clone batch writer use this boundary.
 func (w *Workspace) finishCheckout(j Journal) error {
+	return w.publishCheckout(j, j.Full)
+}
+
+// publishCheckout commits metadata only after working files are durable. A
+// checkpoint may track missing paths in addition to the files in its tree.
+func (w *Workspace) publishCheckout(j Journal, tracked objectstore.Snapshot) error {
 	if j.Merge != nil {
 		mb, e := json.Marshal(*j.Merge)
 		if e != nil {
@@ -1272,7 +1371,7 @@ func (w *Workspace) finishCheckout(j Journal) error {
 		return e
 	}
 	defer tx.Rollback()
-	if e = replaceTracked(tx, j.Full); e != nil {
+	if e = replaceTracked(tx, tracked); e != nil {
 		return e
 	}
 	if j.Move {

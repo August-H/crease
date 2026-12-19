@@ -27,6 +27,24 @@ func FileChanges(base, next Snapshot) Snapshot {
 // UpdateTree rewrites the ancestors of changed leaves. Unchanged subtrees are
 // neither decoded nor serialized. Empty directories disappear as in WriteTree.
 func (s Store) UpdateTree(root string, changes Snapshot) (string, error) {
+	return s.updateTree(root, changes, func(t model.Tree) (string, error) {
+		return s.PutJSON("tree", t)
+	})
+}
+
+// PreviewTree computes the exact root that UpdateTree would publish without
+// adding any objects to the store. Both paths validate the same tree encoding.
+func (s Store) PreviewTree(root string, changes Snapshot) (string, error) {
+	return s.updateTree(root, changes, func(t model.Tree) (string, error) {
+		o, err := model.JSON("tree", t)
+		if err != nil {
+			return "", err
+		}
+		return o.ID(), nil
+	})
+}
+
+func (s Store) updateTree(root string, changes Snapshot, save func(model.Tree) (string, error)) (string, error) {
 	if len(changes) == 0 && root != "" {
 		return root, nil
 	}
@@ -109,7 +127,7 @@ func (s Store) UpdateTree(root string, changes Snapshot) (string, error) {
 			t.Entries = append(t.Entries, en)
 		}
 		model.Sort(t.Entries)
-		next, e := s.PutJSON("tree", t)
+		next, e := save(t)
 		return next, len(entries) == 0, e
 	}
 	id, _, e := write(root, u, 0)

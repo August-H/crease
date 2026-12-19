@@ -6,30 +6,34 @@ import (
 )
 
 var usages = map[string]string{
-	"key":       "key [show|share|copy|fingerprint]\n       crease key init [--file PRIVATE_KEY_FILE] [--comment TEXT]\n       crease key use PRIVATE_KEY_FILE\n\nshare prints and copies only the public key. The private key stays on this computer.",
-	"access":    "access grant [PUBLIC_KEY|FILE|-] [--clipboard] [--role read|write|admin]\n       crease access revoke [PUBLIC_KEY|FILE|-] [--clipboard]\n       crease access list\n\nOmit the key to paste a public key interactively. The default role is read.",
-	"init":      "init [-b BRANCH] [-q] [DIRECTORY]",
-	"add":       "add [-A|--all] [--] PATH...",
-	"status":    "status [-sb] [--porcelain[=v1]] [-z]",
-	"commit":    "commit [-a|--all] [-q] -m MESSAGE",
-	"log":       "log [--oneline] [--no-decorate] [-n COUNT] [REF]",
-	"diff":      "diff [REF [REF]]",
-	"show":      "show [REF]",
-	"branch":    "branch [-v] | NAME [START-POINT] | -m [OLD] NEW | -d|-D NAME",
-	"switch":    "switch BRANCH | -c NAME [START-POINT]",
-	"checkout":  "checkout BRANCH | -b NAME [START-POINT]",
-	"remote":    "remote [-v] | add origin URL | set-url origin URL | get-url origin | remove origin",
-	"config":    "config [--get] user.name|user.email|author [VALUE]",
-	"push":      "push [-u|--set-upstream] [-q] [origin [BRANCH]]",
-	"pull":      "pull [--ff-only] [-q] [origin [BRANCH]]",
-	"fetch":     "fetch [--full] [-q] [origin [BRANCH]] | --commit ID [--full]",
-	"clone":     "clone URL [DIRECTORY] [--branch BRANCH] [--paths DIR,DIR] [--full]",
-	"create":    "create URL [DIRECTORY]\n\nUse . as DIRECTORY to connect an existing local Crease repository.",
-	"rm":        "rm --cached [--] PATH...",
-	"restore":   "restore [REF] [--force]",
-	"merge":     "merge REF | --continue | --abort",
-	"rev-parse": "rev-parse [--short] HEAD|REF | --show-toplevel | --is-inside-work-tree",
-	"fsck":      "fsck\n\nVerify commits, trees, and cached blobs reachable from all local branches offline.\nUnfetched historical and unselected sparse blobs are reported as deferred without network access.",
+	"version":    "version [--json]",
+	"worktree":   "worktree add -b NAME DIRECTORY [REF] [--json]\n       crease worktree collect DIRECTORY [--expect-head ID] [--expect-previous ID] [--json]\n\nAdd uses a new directory outside the repository. Collect imports commits only. It leaves the current checkout unchanged.",
+	"key":        "key [show|share|copy|fingerprint]\n       crease key init [--file PRIVATE_KEY_FILE] [--comment TEXT]\n       crease key use PRIVATE_KEY_FILE\n\nshare prints and copies only the public key. The private key stays on this computer.",
+	"access":     "access grant [PUBLIC_KEY|FILE|-] [--clipboard] [--role read|write|admin]\n       crease access revoke [PUBLIC_KEY|FILE|-] [--clipboard]\n       crease access list\n\nOmit the key to paste a public key interactively. The default role is read.",
+	"init":       "init [-b BRANCH] [-q] [DIRECTORY]",
+	"add":        "add [-A|--all] [--] PATH...",
+	"status":     "status [-sb] [--porcelain[=v1]] [-z] | --json",
+	"commit":     "commit [-a|--all] [-q|--json] (-m MESSAGE | --dry-run [--patch]) [--expect-branch NAME] [--expect-head ID|unborn] [--expect-tree ID] [--expect-plan ID] [-- PATH...]",
+	"checkpoint": "checkpoint save [-m MESSAGE] [--json]\n       crease checkpoint list [--json]\n       crease checkpoint restore ID [--force] [--json]\n\nRestore requires the same branch, HEAD and sparse paths. --force discards current tracked changes.",
+	"log":        "log [--oneline|--json] [--decorate|--no-decorate] [-n COUNT] [REF]",
+	"diff":       "diff [--stat|--name-only|--name-status|--json] [--exit-code] [REF [REF]] [-- PATH...]",
+	"show":       "show [--json] [REF] | REF:PATH",
+	"branch":     "branch [-v|--json] | NAME [START-POINT] | -m [OLD] NEW | -d|-D NAME",
+	"reflog":     "reflog [--json] [-n COUNT] [BRANCH]",
+	"switch":     "switch BRANCH | -c NAME [START-POINT]",
+	"checkout":   "checkout BRANCH | -b NAME [START-POINT]",
+	"remote":     "remote [-v] | add origin URL | set-url origin URL | get-url origin | remove origin",
+	"config":     "config [--get] user.name|user.email|author [VALUE]",
+	"push":       "push [-u|--set-upstream] [-q] [origin [BRANCH]]",
+	"pull":       "pull [--ff-only] [-q] [origin [BRANCH]]",
+	"fetch":      "fetch [--full] [-q] [origin [BRANCH]] | --commit ID [--full]",
+	"clone":      "clone URL [DIRECTORY] [--branch BRANCH] [--paths DIR,DIR] [--full]",
+	"create":     "create URL [DIRECTORY]\n\nUse . as DIRECTORY to connect an existing local Crease repository.",
+	"rm":         "rm --cached [--] PATH...",
+	"restore":    "restore [REF] [--force]",
+	"merge":      "merge [--dry-run [--json]] [--expect-branch NAME] [--expect-head ID|unborn] REF | --continue | --abort",
+	"rev-parse":  "rev-parse [--short] HEAD|REF | --show-toplevel | --is-inside-work-tree",
+	"fsck":       "fsck\n\nVerify commits, trees, and cached blobs reachable from all local branches offline.\nUnfetched historical and unselected sparse blobs are reported as deferred without network access.",
 }
 
 func (a *app) printHelp(command string) error {
@@ -40,7 +44,7 @@ func (a *app) printHelp(command string) error {
 	if usage, ok := usages[command]; ok {
 		fmt.Fprintf(a.out, "usage: crease %s\n", usage)
 		if command == "add" || command == "commit" || command == "status" {
-			fmt.Fprintln(a.out, "\nCrease commits all tracked changes. There is no separate staging area.")
+			fmt.Fprintln(a.out, "\nCrease commits all tracked changes by default. Use commit -- PATH... to limit the scope. There is no separate staging area.")
 		}
 		return nil
 	}
@@ -49,4 +53,16 @@ func (a *app) printHelp(command string) error {
 		return nil
 	}
 	return fmt.Errorf("'%s' is not a crease command. See 'crease --help'", command)
+}
+
+// Derive the machine-readable command reference from the same usage lines as
+// help so agents can discover the supported flag combinations offline.
+func jsonCommands() map[string]string {
+	commands := make(map[string]string)
+	for name, usage := range usages {
+		if strings.Contains(usage, "--json") {
+			commands[name], _, _ = strings.Cut(usage, "\n\n")
+		}
+	}
+	return commands
 }

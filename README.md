@@ -1,8 +1,8 @@
 # Crease
 
-Self-hosted version control in a single Go binary: CLI, SSH server, key-based access, pull requests, and a merge queue. No web UI, accounts, or external database.
+Self-hosted version control for people and coding agents. One Go binary includes the CLI, SSH server, key-based access, pull requests, and a merge queue. No web UI, accounts, or external database.
 
-Crease has its own SHA-256 object format and SSH protocol (not Git-compatible). The CLI follows Git syntax ([docs/CLI.md](docs/CLI.md)), except there is no staging area: `add` tracks files and `commit` snapshots all tracked changes.
+Crease uses its own SHA-256 objects and SSH protocol. Git clients cannot connect. The [CLI](docs/CLI.md) uses familiar Git syntax with no staging area. `add` tracks files. A plain `commit` snapshots all tracked changes, or use `commit -m MESSAGE -- PATH...` to limit the scope.
 
 ## Build
 
@@ -14,6 +14,25 @@ go build -o bin/crease ./cmd/crease
 ```
 
 Put `bin/crease` on your `PATH`. Run `make release` to cross-compile Linux/macOS binaries into `bin/releases/`.
+
+## Working with agents
+
+Give each agent a new directory and branch. Your current edits stay in your checkout. This example uses `jq` and starts from a commit that tracks `README.md`.
+
+```sh
+crease worktree add -b agent/docs ../docs-worker
+# After the agent edits README.md in ../docs-worker
+proposal=$(crease -C ../docs-worker commit --dry-run --patch --json -- README.md)
+printf '%s\n' "$proposal" | jq -r .patch
+# After review
+plan=$(printf '%s\n' "$proposal" | jq -er 'select(.committable) | .plan')
+crease -C ../docs-worker commit --expect-plan "$plan" -m "Clarify setup" -- README.md
+tip=$(crease -C ../docs-worker rev-parse HEAD)
+crease worktree collect ../docs-worker --expect-head "$tip" --json
+crease merge --dry-run --json "$tip"
+```
+
+The plan pins the branch, parents and exact file tree. A stale plan fails before publication. Collection brings back commits for review without switching branches or changing your files. Preview and apply the merge once tracked edits are clean. See [the agent workflow](docs/CLI.md#agent-workflow) for pinned merges, local checkpoints and the JSON contract.
 
 ## Quick start
 

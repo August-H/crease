@@ -40,16 +40,22 @@ Local commands:
   untrack PATH                     Stop tracking a path, keeping its files
   rm --cached PATH...              Stop tracking files, keeping working copies
   status [-sb] [--porcelain] [-z]   Show changes and untracked files
-  commit [-a] -m MESSAGE           Commit every tracked change
-  log [--oneline] [-n N] [REF]      Show first-parent history
-  show [REF]                       Show a commit and its patch
-  diff [--stat] [REF [REF]]         Compare revisions or the workspace
-  branch [-v] [NAME [REF]]         List branches or create one
+  status --json                    Inspect changes, upstream and pending merge
+  commit -m MESSAGE [-- PATH...]   Commit tracked changes, optionally by path
+  commit --dry-run [--patch]       Preview the tree, paths and optional patch
+  checkpoint save|list|restore     Save or restore local tracked work
+  worktree add -b NAME DIR [REF]   Start an isolated local checkout
+  worktree collect DIR             Import commits into a review branch
+  log [--oneline|--json] [-n N]    Show first-parent history
+  show [--json] [REF] | REF:PATH   Inspect a commit or read a file at a revision
+  diff [REF [REF]] [-- PATH...]    Compare revisions or the workspace
+  branch [-v|--json] [NAME [REF]]  List branches or create one
+  reflog [--json] [-n N] [BRANCH]  Inspect local branch movements
   branch -m [OLD] NEW | -d|-D NAME Rename or delete a branch
   switch [-c NAME] [REF]           Switch branches or create and switch
   checkout [-b NAME] [REF]         Alias for branch switching
   rev-parse [--short] REF          Resolve a revision or show workspace paths
-  merge REF                        Merge a revision, or begin conflict resolution
+  merge [--dry-run] REF            Preview or merge a revision
   merge --continue|--abort         Commit a resolution, or restore pre-merge files
   restore [REF] [--force]           Restore tracked files; --force discards edits
   recover                          Finish an interrupted workspace update
@@ -82,10 +88,10 @@ Remote commands:
   check JOB [--name NAME --head ID --status STATUS]
   backup --data DIR --output DIR   Back up a stopped server
   restore-server --input DIR --data DIR
-  version
+  version [--json]                 Show version and JSON command support
 
 Use CREASE_KEY, CREASE_KNOWN_HOSTS, and CREASE_AUTHOR for defaults.
-Crease commits every tracked change. add tracks files; there is no staging area.
+By default Crease commits every tracked change. add tracks files; there is no staging area.
 Use crease help COMMAND for command usage. Legacy commands remain supported.
 All repositories are private. SSH encrypts traffic; stored files are readable
 by the server operator. File contents are limited to 8 MiB in this release.
@@ -152,8 +158,14 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return a.printHelp("")
 	}
 	if args[0] == "version" {
+		if len(args) == 2 && args[1] == "--json" {
+			return writeJSON(out, map[string]any{
+				"version": version, "format": model.Version, "protocol": protocol.Version,
+				"schema": 1, "commands": jsonCommands(),
+			})
+		}
 		if len(args) != 1 {
-			return errors.New("usage: crease version")
+			return errors.New("usage: crease version [--json]")
 		}
 		fmt.Fprintf(out, "crease %s (format %d, protocol %d)\n", version, model.Version, protocol.Version)
 		return nil
@@ -193,7 +205,10 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return err
 	} else if pending != nil {
 		switch command {
-		case "switch", "checkout", "branch", "pull", "sparse":
+		case "switch", "checkout", "branch", "pull", "sparse", "worktree":
+			if command == "branch" && len(args) == 1 && args[0] == "--json" {
+				return a.branch(w, args)
+			}
 			return errors.New("finish the pending merge with commit or merge --continue, or use merge --abort")
 		}
 	}
@@ -208,6 +223,18 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return a.status(w, args)
 	case "commit":
 		return a.commit(w, args)
+	case "checkpoint":
+		return a.checkpoint(w, args)
+	case "worktree":
+		if len(args) > 0 {
+			switch args[0] {
+			case "add":
+				return a.worktreeAdd(w, args[1:])
+			case "collect":
+				return a.worktreeCollect(w, args[1:])
+			}
+		}
+		return errors.New("usage: crease " + usages["worktree"])
 	case "config":
 		return a.config(w, args)
 	case "remote":
@@ -222,6 +249,8 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return a.revParse(w, args)
 	case "branch":
 		return a.branch(w, args)
+	case "reflog":
+		return a.reflog(w, args)
 	case "switch", "checkout":
 		return a.switchBranch(w, command, args)
 	case "restore":
@@ -272,24 +301,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		}
 		return w.SetSparse(paths)
 	case "merge":
-		if len(args) != 1 {
-			return errors.New("usage: crease merge REF")
-		}
-		if args[0] == "--continue" || args[0] == "--abort" {
-			m, e := w.MergeState()
-			if e != nil {
-				return e
-			}
-			if m == nil {
-				return errors.New("no merge is pending")
-			}
-			if args[0] == "--abort" {
-				return w.AbortMerge()
-			}
-			_, e = w.Commit("Merge "+m.Ref, a.author(w), nil)
-			return e
-		}
-		return a.merge(w, args[0])
+		return a.merge(w, args)
 	case "fetch", "pull", "push":
 		return a.sync(command, w, args)
 	case "access":
@@ -332,11 +344,24 @@ func (a *app) flags(name string) *flag.FlagSet {
 // Accept command flags before or after positional arguments, as the documented
 // CLI examples do. -- ends option parsing for paths beginning with a dash.
 func parse(f *flag.FlagSet, args []string) error {
+	return parsePaths(f, args, nil)
+}
+
+// Commands that distinguish revisions or flags from a literal path scope must
+// see the separator only when it wasn't consumed as an option value.
+func parsePaths(f *flag.FlagSet, args []string, paths *[]string) error {
 	var options, pos []string
 	for i := 0; i < len(args); i++ {
 		token := args[i]
 		if token == "--" {
-			pos = append(pos, args[i+1:]...)
+			if paths == nil {
+				pos = append(pos, args[i+1:]...)
+			} else {
+				if i+1 == len(args) {
+					return errors.New("expected at least one path after --")
+				}
+				*paths = args[i+1:]
+			}
 			break
 		}
 		if !strings.HasPrefix(token, "-") || token == "-" {
@@ -643,11 +668,12 @@ func (a *app) log(w *workspace.Workspace, args []string) error {
 	oneline := f.Bool("oneline", false, "show short commit IDs and subjects")
 	decorate := f.Bool("decorate", false, "show HEAD and the current branch")
 	noDecorate := f.Bool("no-decorate", false, "omit decorations")
+	asJSON := f.Bool("json", false, "print a page of commit metadata")
 	if e := parse(f, args); e != nil {
 		return e
 	}
-	if f.NArg() > 1 || *n < 1 || *n > 10000 {
-		return errors.New("usage: crease log [--oneline] [-n COUNT] [REF]")
+	if f.NArg() > 1 || *n < 1 || *n > 10000 || (*asJSON && (*oneline || *decorate || *noDecorate)) {
+		return errors.New("usage: crease log [--oneline|--json] [-n COUNT] [REF]")
 	}
 	ref := "HEAD"
 	if f.NArg() == 1 {
@@ -656,6 +682,9 @@ func (a *app) log(w *workspace.Workspace, args []string) error {
 	head, e := resolve(w, ref)
 	if e != nil {
 		return e
+	}
+	if *asJSON {
+		return a.logJSON(w, head, *n)
 	}
 	current, e := w.Head()
 	if e != nil {
@@ -692,12 +721,24 @@ func (a *app) diff(w *workspace.Workspace, args []string) error {
 	nameStatus := f.Bool("name-status", false, "show change codes and file names")
 	stat := f.Bool("stat", false, "show a diffstat")
 	exitCode := f.Bool("exit-code", false, "exit with 1 if there are changes")
-	if e := parse(f, args); e != nil {
+	asJSON := f.Bool("json", false, "show file changes and object IDs without fetching blobs")
+	var paths []string
+	if e := parsePaths(f, args, &paths); e != nil {
 		return e
 	}
 	args = f.Args()
-	if len(args) > 2 {
-		return errors.New("usage: crease diff [--stat|--name-only|--name-status] [REF [REF]]")
+	if len(args) > 2 || (*asJSON && (*names || *nameStatus || *stat)) {
+		return errors.New("usage: crease diff [--stat|--name-only|--name-status|--json] [--exit-code] [REF [REF]] [-- PATH...]")
+	}
+	paths, e := w.ProjectPaths(a.cwd, paths)
+	if e != nil {
+		return e
+	}
+	for _, p := range paths {
+		if p == "." {
+			paths = nil
+			break
+		}
 	}
 	ref := "HEAD"
 	if len(args) > 0 {
@@ -708,25 +749,33 @@ func (a *app) diff(w *workspace.Workspace, args []string) error {
 		return e
 	}
 	var left, right objectstore.Snapshot
+	var target *string
 	working := len(args) < 2
 	if !working {
 		bh, err := resolve(w, args[1])
 		if err != nil {
 			return err
 		}
+		target = &bh
 		left, right, e = w.Store.ChangedSnapshots(ah, bh)
 	} else {
 		left, e = w.CommittedSnapshot(ah)
 		if e != nil {
 			return e
 		}
-		right, e = w.InspectSnapshot()
-		if e != nil {
-			return e
-		}
-		changes := objectstore.FileChanges(left, right)
+		right, e = w.InspectDiff(paths)
+	}
+	if e != nil {
+		return e
+	}
+	// ChangedSnapshots already prunes unchanged subtrees. Working snapshots
+	// may share the workspace cache, so never filter either map in place.
+	if working || len(paths) != 0 {
 		l, r := objectstore.Snapshot{}, objectstore.Snapshot{}
-		for p := range changes {
+		for p := range objectstore.FileChanges(left, right) {
+			if !workspace.Selected(p, paths) {
+				continue
+			}
 			if f, ok := left[p]; ok {
 				l[p] = f
 			}
@@ -736,44 +785,50 @@ func (a *app) diff(w *workspace.Workspace, args []string) error {
 		}
 		left, right = l, r
 	}
-	if e != nil {
-		return e
-	}
-	if *names || *nameStatus {
-		changes := objectstore.FileChanges(left, right)
-		for _, p := range sortedPaths(changes) {
+	if *asJSON {
+		if err := writeJSON(a.out, map[string]any{
+			"base": ah, "head": target, "changes": describeChanges(left, right),
+		}); err != nil {
+			return err
+		}
+	} else if *names || *nameStatus {
+		for _, c := range describeChanges(left, right) {
 			if *nameStatus {
-				code := "M"
-				if _, ok := left[p]; !ok {
-					code = "A"
-				} else if _, ok := right[p]; !ok {
-					code = "D"
-				}
-				fmt.Fprintf(a.out, "%s\t", code)
+				fmt.Fprintf(a.out, "%s\t", c.Code)
 			}
-			fmt.Fprintln(a.out, quotePath(p))
+			fmt.Fprintln(a.out, quotePath(c.Path))
 		}
 	} else if e = a.printDiff(w, left, right, working, *stat); e != nil {
 		return e
 	}
-	if *exitCode && len(objectstore.FileChanges(left, right)) > 0 {
+	if *exitCode && (len(left) != 0 || len(right) != 0) {
 		return &ExitError{Message: "differences found"}
 	}
 	return nil
 }
 
-func (a *app) printDiff(w *workspace.Workspace, left, right objectstore.Snapshot, working, stat bool) error {
+type diffReader func(string, objectstore.File, bool) ([]byte, error)
+
+func (a *app) diffReader(w *workspace.Workspace, left, right objectstore.Snapshot, working bool) (diffReader, error) {
 	var needed []string
 	for p, file := range left {
 		if other, ok := right[p]; !ok || other.ID != file.ID {
 			needed = append(needed, file.ID)
 		}
 	}
-	if !working {
-		for p, file := range right {
-			if other, ok := left[p]; !ok || other.ID != file.ID {
-				needed = append(needed, file.ID)
-			}
+	// Outside the sparse selection the working snapshot is supplied by
+	// history, including hidden changes brought in by a pending merge.
+	var sparse []string
+	if working {
+		sparse = w.Sparse()
+	}
+	fromDisk := func(p string) bool { return working && workspace.Selected(p, sparse) }
+	for p, file := range right {
+		if fromDisk(p) {
+			continue
+		}
+		if other, ok := left[p]; !ok || other.ID != file.ID {
+			needed = append(needed, file.ID)
 		}
 	}
 	var missing []string
@@ -785,19 +840,27 @@ func (a *app) printDiff(w *workspace.Workspace, left, right objectstore.Snapshot
 	if len(missing) > 0 {
 		c, err := a.connect(w)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer c.Close()
 		if err = syncer.Download(c, w.Store, missing); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	read := func(p string, file objectstore.File, isRight bool) ([]byte, error) {
-		if working && isRight {
+		if isRight && fromDisk(p) {
 			return w.WorkingBytes(p, file)
 		}
 		o, err := w.Store.Get(file.ID)
 		return o.Data, err
+	}
+	return read, nil
+}
+
+func (a *app) printDiff(w *workspace.Workspace, left, right objectstore.Snapshot, working, stat bool) error {
+	read, err := a.diffReader(w, left, right, working)
+	if err != nil {
+		return err
 	}
 	if stat {
 		stats, err := diff.StatsWith(left, right, read)
@@ -816,12 +879,21 @@ func (a *app) printDiff(w *workspace.Workspace, left, right objectstore.Snapshot
 }
 
 func (a *app) show(w *workspace.Workspace, args []string) error {
-	if len(args) > 1 {
-		return errors.New("usage: crease show [REF]")
+	f := a.flags("show")
+	asJSON := f.Bool("json", false, "print commit metadata and changed paths")
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	if f.NArg() > 1 {
+		return errors.New("usage: crease show [--json] [REF] | REF:PATH")
 	}
 	ref := "HEAD"
-	if len(args) == 1 {
-		ref = args[0]
+	if f.NArg() == 1 {
+		ref = f.Arg(0)
+	}
+	ref, path, file := strings.Cut(ref, ":")
+	if file && (*asJSON || !model.ValidPath(path)) {
+		return errors.New("usage: crease show REF:PATH (provide a repository-relative file path without --json)")
 	}
 	head, err := resolve(w, ref)
 	if err != nil {
@@ -834,6 +906,9 @@ func (a *app) show(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
+	if file {
+		return a.showFile(w, c.Tree, path)
+	}
 	parent := ""
 	if len(c.Parents) > 0 {
 		parent = c.Parents[0]
@@ -842,110 +917,14 @@ func (a *app) show(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return writeJSON(a.out, struct {
+			historyEntry
+			Changes []fileChange `json:"changes"`
+		}{historyEntry{ID: head, Commit: c}, describeChanges(left, right)})
+	}
 	fmt.Fprint(a.out, formatCommit(c, head))
 	return a.printDiff(w, left, right, false, false)
-}
-
-func (a *app) merge(w *workspace.Workspace, ref string) error {
-	if pending, e := w.MergeState(); e != nil {
-		return e
-	} else if pending != nil {
-		return errors.New("a merge is pending; use merge --continue or merge --abort")
-	}
-	if e := w.Clean(); e != nil {
-		return e
-	}
-	head, e := w.Head()
-	if e != nil {
-		return e
-	}
-	other, e := resolve(w, ref)
-	if e != nil {
-		return e
-	}
-	if other == "" {
-		return errors.New("cannot merge an empty branch")
-	}
-	if ok, e := w.Store.IsAncestor(other, head); e != nil {
-		return e
-	} else if ok {
-		fmt.Fprintln(a.out, "Already up to date.")
-		return nil
-	}
-	if e = a.ensure(w, other, nil); e != nil {
-		return e
-	}
-	if ok, e := w.Store.IsAncestor(head, other); e != nil {
-		return e
-	} else if ok {
-		return w.Checkout(w.Branch(), other, true, false, w.Sparse())
-	}
-	base, e := w.Store.MergeBase(head, other)
-	if e != nil {
-		return e
-	}
-	if e = a.ensure(w, base, nil); e != nil {
-		return e
-	}
-	if e = a.ensure(w, head, nil); e != nil {
-		return e
-	}
-	bs, e := w.Store.Snapshot(base)
-	if e != nil {
-		return e
-	}
-	left, e := w.Store.Snapshot(head)
-	if e != nil {
-		return e
-	}
-	right, e := w.Store.Snapshot(other)
-	if e != nil {
-		return e
-	}
-	merged, e := diff.Snapshots(w.Store, bs, left, right)
-	if e != nil {
-		var conflicts *diff.ConflictError
-		if !errors.As(e, &conflicts) {
-			return e
-		}
-		for _, p := range conflicts.Paths {
-			if f, ok := left[p]; ok {
-				merged[p] = f
-			} else {
-				delete(merged, p)
-			}
-		}
-		tree, err := w.Store.WriteTree(merged)
-		if err != nil {
-			return err
-		}
-		temporary, err := w.Store.PutJSON("commit", model.Commit{Tree: tree, Parents: []string{head, other}, Author: a.author(w), Time: time.Now().UTC().Format(time.RFC3339Nano), Message: "Pending merge of " + ref})
-		if err != nil {
-			return err
-		}
-		originalSparse := w.Sparse()
-		selected := append([]string{}, originalSparse...)
-		if len(originalSparse) > 0 {
-			for _, p := range conflicts.Paths {
-				if !workspace.Selected(p, selected) {
-					selected = append(selected, p)
-				}
-			}
-		}
-		if err = w.StartMerge(workspace.MergeState{Branch: w.Branch(), Head: head, Other: other, Ref: ref, Pending: temporary, Sparse: originalSparse}, selected); err != nil {
-			return err
-		}
-		return fmt.Errorf("%w; nonconflicting changes applied, conflicting paths retain this branch's contents. Resolve them, then run crease merge --continue or crease merge --abort", e)
-	}
-	tree, e := w.Store.WriteTree(merged)
-	if e != nil {
-		return e
-	}
-	id, e := w.Store.PutJSON("commit", model.Commit{Tree: tree, Parents: []string{head, other}, Author: a.author(w), Time: time.Now().UTC().Format(time.RFC3339Nano), Message: "Merge " + ref})
-	if e != nil {
-		return e
-	}
-	return w.Checkout(w.Branch(), id, true, false, w.Sparse())
 }
 
 func (a *app) access(w *workspace.Workspace, args []string) error {
