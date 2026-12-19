@@ -3,6 +3,7 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -119,12 +120,29 @@ func TestCloneBatchInterruptedPublicationRecoversFromObjects(t *testing.T) {
 	if got, e := w.Head(); e != nil || got != head {
 		t.Fatal("recovery did not publish the expected head")
 	}
+	work, e := w.InspectSnapshot()
+	check(t, e)
+	if !maps.Equal(work, snapshot) {
+		t.Fatal("recovery changed file contents or recorded executable modes")
+	}
 	for p, file := range snapshot {
 		if got := cloneRead(t, w, p); got != string(blobs[file.ID]) {
 			t.Fatalf("recovery lost %s", p)
 		}
 		_, e = w.Store.Verify(file.ID)
 		check(t, e)
+	}
+}
+
+func TestRecoveryComparesRepresentableFileAttributes(t *testing.T) {
+	executable := objectstore.File{ID: "same", Mode: "exec"}
+	plain := objectstore.File{ID: "same", Mode: "file"}
+	edited := objectstore.File{ID: "edited", Mode: "exec"}
+	if !matchesJournalFile(executable, executable) || matchesJournalFile(edited, executable) || matchesJournalFile(plain, objectstore.File{}) {
+		t.Fatal("recovery must require matching blob IDs")
+	}
+	if matchesJournalFile(plain, executable) != (runtime.GOOS == "windows") {
+		t.Fatal("recovery must check executable bits on platforms that represent them")
 	}
 }
 

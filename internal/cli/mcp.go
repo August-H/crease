@@ -46,21 +46,21 @@ func (a *app) mcp(args []string, version string) error {
 		return err
 	}
 	s := mcpServer{root: w.Root, version: version, tools: mcpTools(*write, *workers != "", *land)}
+	s.metadata, err = checkState(s.root)
 	w.Close()
-	s.metadata, err = os.Stat(filepath.Join(s.root, ".crease", "state.db"))
 	if err != nil {
 		return err
 	}
 	if *workers != "" {
-		dir, err := filepath.Abs(*workers)
-		if err != nil {
-			return err
+		dir := *workers
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(a.cwd, dir)
 		}
 		s.worktrees, err = filepath.EvalSymlinks(dir)
 		if err != nil {
 			return err
 		}
-		s.workers, err = os.Stat(s.worktrees)
+		s.workers, err = openedFileInfo(s.worktrees)
 		if err != nil {
 			return err
 		}

@@ -138,8 +138,21 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		if e := os.Chdir(*directory); e != nil {
 			return e
 		}
-		defer os.Chdir(previous)
-		a.cwd, _ = os.Getwd()
+		cwd, err := os.Getwd()
+		if err != nil {
+			_ = os.Chdir(previous)
+			return err
+		}
+		a.cwd = cwd
+		if global.Arg(0) == "mcp" {
+			// A long-lived server uses absolute workspace paths. On Windows,
+			// keeping this as the process directory prevents renaming it.
+			if err := os.Chdir(previous); err != nil {
+				return err
+			}
+		} else {
+			defer os.Chdir(previous)
+		}
 	}
 	args = global.Args()
 	if *versionFlag {
