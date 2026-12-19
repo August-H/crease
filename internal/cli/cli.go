@@ -181,6 +181,11 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		return run(a, args, version)
 	}
 	switch command {
+	case "task":
+		// Checks release the coordinator while the external command runs.
+		if len(args) > 0 && args[0] == "check" {
+			return a.taskCheck(args[1:])
+		}
 	case "key":
 		return a.key(args)
 	case "monitor":
