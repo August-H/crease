@@ -98,6 +98,7 @@ by the server operator. File contents are limited to 8 MiB in this release.
 `
 
 type app struct {
+	offline  bool
 	in       io.Reader
 	out, err io.Writer
 	opts     transport.Options
@@ -128,7 +129,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 	a.opts.Err = errOut
 	if e := global.Parse(args); e != nil {
 		if e == flag.ErrHelp {
-			fmt.Fprint(out, help)
+			fmt.Fprint(out, fullHelp())
 			return nil
 		}
 		return e
@@ -177,6 +178,9 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 	if _, known := usages[command]; !known && !strings.Contains(" serve access pr job policy check backup restore-server sparse monitor recover untrack ", " "+command+" ") {
 		return fmt.Errorf("'%s' is not a crease command. See 'crease --help'", command)
 	}
+	if run := groups[command].standalone; run != nil {
+		return run(a, args, version)
+	}
 	switch command {
 	case "key":
 		return a.key(args)
@@ -211,6 +215,9 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 			}
 			return errors.New("finish the pending merge with commit or merge --continue, or use merge --abort")
 		}
+	}
+	if run := groups[command].local; run != nil {
+		return run(a, w, args)
 	}
 	switch command {
 	case "add":
@@ -437,6 +444,9 @@ func short(s string) string {
 	return s
 }
 func (a *app) connect(w *workspace.Workspace) (*transport.Client, error) {
+	if a.offline {
+		return nil, errors.New("object is not cached locally; run crease fetch --full outside the offline session")
+	}
 	remote := w.Config("remote")
 	if remote == "" {
 		return nil, errors.New("no remote configured; use crease remote set URL")

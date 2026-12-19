@@ -38,7 +38,7 @@ var usages = map[string]string{
 
 func (a *app) printHelp(command string) error {
 	if command == "" {
-		fmt.Fprint(a.out, help)
+		fmt.Fprint(a.out, fullHelp())
 		return nil
 	}
 	if usage, ok := usages[command]; ok {
@@ -49,7 +49,7 @@ func (a *app) printHelp(command string) error {
 		return nil
 	}
 	if strings.Contains(" serve access pr job policy check backup restore-server sparse monitor recover untrack version ", " "+command+" ") {
-		fmt.Fprint(a.out, help)
+		fmt.Fprint(a.out, fullHelp())
 		return nil
 	}
 	return fmt.Errorf("'%s' is not a crease command. See 'crease --help'", command)
