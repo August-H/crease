@@ -45,6 +45,10 @@ Each submission adds a two-parent merge to the candidate in the requested order.
 
 ## Checks and trust
 
-A check runs the exact argument vector after `--` in a disposable directory containing the full candidate tree, with `CREASE_CANDIDATE` set. It inherits the user's privileges and environment. **Only run trusted code.** The temporary directory provides checkout isolation, with no sandbox. The coordinator stays locked for the check. The default timeout is ten minutes and the maximum is one day.
+A check runs the exact argument vector after `--` in a disposable directory containing the full candidate tree, with `CREASE_CANDIDATE` set. It inherits the user's privileges and environment. **Only run trusted code.** The temporary directory provides checkout isolation, with no sandbox. The default timeout is ten minutes and the maximum is one day.
 
-Repeat `--require NAME` at assignment to request multiple checks. A missing required check or any running or failed check blocks landing. Rerun the same name to replace its result. The local database records names, arguments, timestamps and outcomes, so keep secrets out of arguments. JSON includes up to 64 KiB of combined output. These are local coordination records. Use server branch protection for independently enforced review.
+Repeat `--require NAME` at assignment to request multiple checks. Run separate `task check` commands in parallel for the same candidate. Crease locks the coordinator while preparing each checkout and recording results. While the commands run, you can inspect `task checks`, submit other work and run more checks. Landing still verifies the target and submitted tips.
+
+A missing required check or any running or failed check blocks landing. If a check is interrupted and remains `running`, rerun it with the same name. Only the newest run started for that candidate and name counts. An older command may still finish, but Crease discards its result and exits with an error. Use the JSON `run_id` to distinguish attempts.
+
+The local database records names, arguments, run IDs, timestamps and outcomes, so keep secrets out of arguments. JSON includes up to 64 KiB of combined output. These are local coordination records. Use server branch protection for independently enforced review.

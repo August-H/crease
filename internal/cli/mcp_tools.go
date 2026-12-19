@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	registerStandalone("mcp", "mcp [--write [--worktrees DIRECTORY]]", "Serve agent tools over stdio", (*app).mcp)
+	registerStandalone("mcp", "mcp [--write [--worktrees DIRECTORY] [--land]]", "Serve agent tools over stdio", (*app).mcp)
 }
 
 // The advertised input schema doubles as the validation rules. Only tools
@@ -48,7 +48,7 @@ type mcpField struct {
 	Items       *mcpField `json:"items,omitempty"`
 }
 
-func mcpTools(write, worktrees bool) []mcpTool {
+func mcpTools(write, worktrees, land bool) []mcpTool {
 	str := func(desc string, max int) mcpField {
 		return mcpField{Type: "string", Description: desc, MinLength: 1, MaxLength: max}
 	}
@@ -72,6 +72,14 @@ func mcpTools(write, worktrees bool) []mcpTool {
 			Annotations: map[string]bool{"readOnlyHint": !mutating, "destructiveHint": false, "openWorldHint": false},
 		})
 	}
+	contextPaths := paths
+	contextPaths.Description = "Limit the handoff to files and directories under these paths."
+	contextPaths.MaxItems = 32
+	add("context", "Start here for a compact handoff with nearby commits, overlapping tasks, current edits, blockers and suggestions.", false, fields{"paths": contextPaths, "since": str("Exclusive first-parent boundary.", 1024), "limit": count("Rows per section, default 8.", 1, 50)})
+	add("blame", "Trace a line range through merge parents. Set history to inspect earlier first-parent versions.", false, fields{"path": path, "ref": ref, "start": count("First line, one-based.", 1, model.MaxObject), "end": count("Last line, inclusive. Defaults to start.", 1, model.MaxObject), "history": {Type: "boolean", Description: "Return region history."}, "limit": limit}, "path", "start")
+	add("hunks", "Review individual text edits to one tracked file. Supply chosen hunk IDs and that path when previewing and committing.", false, fields{"path": path}, "path")
+	hunks := mcpField{Type: "array", Description: "Reviewed hunk IDs from crease_hunks. Requires exactly one file in paths.", Items: &id, MinItems: 1, MaxItems: 128}
+	add("replay_preview", "Preview one cherry-pick or revert. This never changes history or the working tree.", false, fields{"operation": str("cherry-pick or revert", 11), "ref": ref, "mainline": count("Parent number for a merge.", 1, 2), "patch": {Type: "boolean", Description: "Include the proposed patch."}}, "operation", "ref")
 	add("status", "Inspect workspace changes, HEAD, sparse paths, merge conflicts and cached upstream divergence.", false, fields{})
 	add("branches", "List local branches and cached remote references.", false, fields{})
 	add("log", "Read a first-parent history page. Pass next as ref to continue.", false, fields{"ref": ref, "limit": limit})
@@ -84,19 +92,35 @@ func mcpTools(write, worktrees bool) []mcpTool {
 		"base": ref, "head": str("Second revision. Omit to compare with working files.", 1024), "paths": paths,
 	})
 	add("commit_preview", "Review a proposed tracked snapshot. Include patch for a unified diff. Pass the returned plan and identical paths to crease_commit.", false, fields{
-		"paths": paths, "patch": {Type: "boolean", Description: "Include the patch using cached contents only."},
+		"paths": paths, "hunks": hunks, "patch": {Type: "boolean", Description: "Include the patch using cached contents only."},
 	})
 	add("merge_preview", "Predict merge strategy, checkout blockers, paths and conflicts without changing HEAD or files.", false, fields{"ref": ref}, "ref")
 	add("checkpoints", "List saved local checkpoints, newest first.", false, fields{})
+	task := str("Task name, a single directory component.", 195)
+	patch := mcpField{Type: "boolean", Description: "Include the unified patch."}
+	add("task_list", "List assignments, paths, owners and submission IDs.", false, fields{})
+	add("task_show", "Inspect a task and the changes in its latest submission.", false, fields{"name": task, "patch": patch}, "name")
+	add("task_events", "Read the handoff history for one task.", false, fields{"name": task}, "name")
+	add("task_checks", "List required checks and recorded results on an exact candidate.", false, fields{"candidate": id}, "candidate")
 	if write {
+		add("task_plan", "Compose ordered submissions. Review the patch and conflicts. An empty candidate cannot be landed.", true, fields{"tasks": {Type: "array", Description: "Task names in merge order, prerequisites first.", Items: &task, MinItems: 1, MaxItems: 128}, "patch": patch}, "tasks")
+		if land {
+			add("task_land", "Check out the exact reviewed candidate after checking target, submissions and check results.", true, fields{"candidate": id}, "candidate")
+			tools[len(tools)-1].Annotations["destructiveHint"] = true
+		}
 		add("checkpoint_save", "Save the tracked workspace as a local checkpoint without moving HEAD.", true, fields{"message": message})
 		add("track", "Track named regular files on the expected branch and HEAD. Returns separate tracked and skipped lists. Does not commit.", true, fields{
 			"branch": branch, "head": str("Full current HEAD ID or unborn.", 64), "paths": paths,
 		}, "branch", "head", "paths")
 		add("commit", "Publish only the reviewed plan. If it is stale, preview again and review the new content.", true, fields{
-			"message": message, "plan": str("Exact plan ID from crease_commit_preview.", 64), "paths": paths,
+			"message": message, "plan": str("Exact plan ID from crease_commit_preview.", 64), "paths": paths, "hunks": hunks,
 		}, "message", "plan")
 		if worktrees {
+			scope := paths
+			scope.Description = "Explicit file and directory claims relative to the repository root."
+			check := str("Required local check name.", 200)
+			add("task_start", "Assign a task at the pinned branch tip. Its name becomes the new worker directory.", true, fields{"name": task, "owner": str("Owner label.", 256), "title": message, "branch": branch, "head": id, "paths": scope, "require": {Type: "array", Description: "Checks required before landing.", Items: &check, MinItems: 1, MaxItems: 128}}, "name", "branch", "head", "paths")
+			add("task_submit", "Collect the committed worker tip for review. Requires an exact worker head.", true, fields{"name": task, "head": id, "summary": message}, "name", "head")
 			dir := str("Single directory name under the configured worktree parent.", 180)
 			add("worktree_add", "Create an isolated local worktree from a pinned commit in a new directory.", true, fields{
 				"directory": dir, "branch": branch, "base": id,
@@ -143,8 +167,8 @@ func (t mcpTool) arguments(raw json.RawMessage) (mcpArguments, error) {
 				paths := make([]string, len(v))
 				for i, p := range v {
 					path, ok := p.(string)
-					if !ok || !model.ValidPath(path) || utf8.RuneCountInString(path) > field.Items.MaxLength {
-						return nil, errors.New("expected literal repository-relative file or directory paths")
+					if !ok || !model.ValidPath(path) || utf8.RuneCountInString(path) > field.Items.MaxLength || name == "hunks" && !model.ValidID(path) {
+						return nil, fmt.Errorf("invalid item in %s", name)
 					}
 					paths[i] = path
 				}
@@ -167,6 +191,11 @@ func (arg mcpArguments) count(key string, def int) int {
 	return def
 }
 func (arg mcpArguments) scoped(args []string) []string {
+	if hunks, ok := arg["hunks"].([]string); ok {
+		for _, id := range hunks {
+			args = append(args, "--hunk="+id)
+		}
+	}
 	if paths, ok := arg["paths"].([]string); ok {
 		return append(append(args, "--"), paths...)
 	}
@@ -185,7 +214,43 @@ func (a *app) callMCPTool(w *workspace.Workspace, name string, arg mcpArguments,
 	if ref == "" {
 		ref = "HEAD"
 	}
+	if op, ok := strings.CutPrefix(name, "crease_task_"); ok {
+		return a.mcpTask(w, op, arg, workers)
+	}
 	switch name {
+	case "crease_context":
+		args := []string{"--json", "--limit=" + strconv.Itoa(arg.count("limit", 8))}
+		if since := arg.str("since"); since != "" {
+			args = append(args, "--since="+since)
+		}
+		return a.workspaceContext(w, arg.scoped(args))
+	case "crease_blame":
+		start := arg.count("start", 1)
+		args := []string{"--json", fmt.Sprintf("-L=%d,%d", start, arg.count("end", start))}
+		if arg["history"] == true {
+			args = append(args, "--history", "-n="+strconv.Itoa(arg.count("limit", 20)))
+		} else if _, ok := arg["limit"]; ok {
+			return errors.New("limit requires history")
+		}
+		return a.blame(w, append(args, ref, "--", arg.str("path")))
+	case "crease_hunks":
+		if !model.ValidPath(arg.str("path")) {
+			return errors.New("expected a repository-relative path")
+		}
+		return a.hunks(w, []string{"--json", "--", arg.str("path")})
+	case "crease_replay_preview":
+		op := arg.str("operation")
+		if op != "cherry-pick" && op != "revert" {
+			return errors.New("expected cherry-pick or revert")
+		}
+		args := []string{"--dry-run", "--json", ref}
+		if arg["patch"] == true {
+			args = append(args, "--patch")
+		}
+		if n := arg.count("mainline", 0); n > 0 {
+			args = append(args, "-m="+strconv.Itoa(n))
+		}
+		return a.replay(w, op, args)
 	case "crease_status":
 		return a.status(w, []string{"--json"})
 	case "crease_branches":
