@@ -184,3 +184,29 @@ Small commits pay durable pack/index and SQLite publication costs. Each commit c
 Blob delta matching only finds a common prefix and suffix. Block matching, large-file chunking, and support above the 8 MiB object limit remain future work. Fresh clones batch working-file preparation and syncing, but larger trees still need measurements of file creation, directory publication and tracking updates.
 
 The stress suite measures warm end-to-end clones and concurrent clients on one host. Cold clones, Git partial-clone comparisons, longer-lived pack populations, realistic WAN conditions and heavier merge-queue contention still need controlled measurements. Do not extrapolate these results into a hosting capacity claim.
+
+## Parallel review exercise
+
+Run `make agent-test` to exercise ten concurrent workers with a small local
+Git fixture. To include a project's history and working tree size, provide the
+path to a complete, trusted local Git repository.
+
+```sh
+make build
+python3 -B scripts/agent_workflow.py --source . --workers 10
+```
+
+The script copies the current Git branch into a temporary bare repository,
+imports its history into Crease and creates a disposable fixture directory.
+Choose a source compatible with the [Git bridge](GIT.md) that does not already
+contain `agent-fixture`. With no source argument, the entire project is
+generated locally.
+
+Each worker edits two parts of the same file. The test changes the file again
+after preview to verify rejection, then publishes one reviewed edit while
+preserving the other locally. It submits all worker tips, verifies a required
+check blocks early publication, checks and lands the combined tree, and
+verifies each worker's line attribution. After Git export the script checks
+ancestry, changed paths, file contents and both repositories' integrity.
+The JSON summary reports wall time including setup and cleanup. This is an
+integration test. It does not compare throughput against Git.
