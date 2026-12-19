@@ -60,7 +60,7 @@ func TestGitPatchMetadataAndApplication(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cmd := exec.Command(git, "apply", "-")
+			cmd := exec.Command(git, "-c", "core.autocrlf=false", "apply", "-")
 			cmd.Dir = root
 			cmd.Stdin = strings.NewReader(text)
 			if output, err := cmd.CombinedOutput(); err != nil {

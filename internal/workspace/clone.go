@@ -231,7 +231,7 @@ func (c *CloneCheckout) Wait() error {
 			go func() {
 				defer workers.Done()
 				for p := range jobs {
-					f, e := c.root.Open(c.files[p])
+					f, e := c.root.OpenFile(c.files[p], os.O_RDWR, 0)
 					if e == nil {
 						e = errors.Join(f.Sync(), f.Close())
 					}

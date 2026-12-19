@@ -18,9 +18,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+type windowsDirID struct {
+	vol   uint32
+	idxHi uint32
+	idxLo uint32
+}
+
 type fileScan struct {
 	w      *Workspace
-	dirs   map[string]os.FileInfo
+	dirs   map[string]windowsDirID
 	cutoff time.Time
 }
 
@@ -33,15 +39,52 @@ type fileBasicInfo struct {
 	_              uint32
 }
 
+func unwrapPathErr(e error) error {
+	var pe *os.PathError
+	if errors.As(e, &pe) {
+		return pe.Err
+	}
+	return e
+}
+
+func lstatDir(full string) (windowsDirID, error) {
+	st, e := os.Lstat(full)
+	if e != nil {
+		return windowsDirID{}, e
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return windowsDirID{}, errors.New("not a directory")
+	}
+	pathp, e := windows.UTF16PtrFromString(full)
+	if e != nil {
+		return windowsDirID{}, e
+	}
+	attrs := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	h, e := windows.CreateFile(pathp, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, attrs, 0)
+	if e != nil {
+		return windowsDirID{}, e
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if e = windows.GetFileInformationByHandle(h, &info); e != nil {
+		return windowsDirID{}, e
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return windowsDirID{}, errors.New("not a directory")
+	}
+	return windowsDirID{
+		vol:   info.VolumeSerialNumber,
+		idxHi: info.FileIndexHigh,
+		idxLo: info.FileIndexLow,
+	}, nil
+}
+
 func (w *Workspace) newScan() (*fileScan, error) {
-	st, e := os.Lstat(w.Root)
+	id, e := lstatDir(w.Root)
 	if e != nil {
 		return nil, e
 	}
-	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("workspace root is not a directory")
-	}
-	return &fileScan{w: w, dirs: map[string]os.FileInfo{"": st}, cutoff: time.Now().Add(-time.Second)}, nil
+	return &fileScan{w: w, dirs: map[string]windowsDirID{"": id}, cutoff: time.Now().Add(-time.Second)}, nil
 }
 
 func (s *fileScan) close() {}
@@ -52,11 +95,11 @@ func (s *fileScan) check() error {
 		if p != "" {
 			full = filepath.Join(s.w.Root, filepath.FromSlash(p))
 		}
-		current, e := os.Lstat(full)
+		current, e := lstatDir(full)
 		if e != nil {
 			return e
 		}
-		if !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(held, current) {
+		if current != held {
 			return fmt.Errorf("directory changed during scan; retry: %s", p)
 		}
 	}
@@ -64,11 +107,23 @@ func (s *fileScan) check() error {
 }
 
 func (s *fileScan) directory(p string) (string, error) {
-	if _, ok := s.dirs[p]; ok {
+	if held, ok := s.dirs[p]; ok {
+		var full string
 		if p == "" {
-			return s.w.Root, nil
+			full = s.w.Root
+		} else {
+			parent, name := path.Split(p)
+			parentFull, e := s.directory(strings.TrimSuffix(parent, "/"))
+			if e != nil {
+				return "", e
+			}
+			full = filepath.Join(parentFull, name)
 		}
-		return filepath.Join(s.w.Root, filepath.FromSlash(p)), nil
+		current, e := lstatDir(full)
+		if e != nil || current != held {
+			return "", fmt.Errorf("directory changed during scan; retry: %s", p)
+		}
+		return full, nil
 	}
 	parent, name := path.Split(p)
 	parentFull, e := s.directory(strings.TrimSuffix(parent, "/"))
@@ -76,14 +131,11 @@ func (s *fileScan) directory(p string) (string, error) {
 		return "", e
 	}
 	full := filepath.Join(parentFull, name)
-	st, e := os.Lstat(full)
+	id, e := lstatDir(full)
 	if e != nil {
-		return "", &os.PathError{Op: "open directory without following symlinks", Path: p, Err: e}
+		return "", &os.PathError{Op: "open directory without following symlinks", Path: p, Err: unwrapPathErr(e)}
 	}
-	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return "", &os.PathError{Op: "open directory without following symlinks", Path: p, Err: errors.New("not a directory")}
-	}
-	s.dirs[p] = st
+	s.dirs[p] = id
 	return full, nil
 }
 
