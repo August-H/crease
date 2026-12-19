@@ -831,7 +831,9 @@ func (w *Workspace) commit(message, author string, parents, paths []string, guar
 	}
 	var snapshot objectstore.Snapshot
 	var removed []string
-	if paths == nil {
+	if guard.Hunks != nil {
+		_, snapshot, _, e = w.hunkSnapshot(head, paths, guard.Hunks, true)
+	} else if paths == nil {
 		snapshot, e = w.Snapshot()
 	} else {
 		snapshot, removed, e = w.scopedSnapshot(head, paths, true)
