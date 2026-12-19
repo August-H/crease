@@ -6,10 +6,14 @@ import (
 )
 
 var usages = map[string]string{
+	"pr":         "pr create [--base BRANCH] --title TITLE [--body TEXT] [--expect-head ID] [--json]\n       crease pr list [--after ID] [--limit N] [--json]\n       crease pr show ID [--after ID] [--limit N] [--expect-head ID] [--json]\n       crease pr diff|approve|close ID [--expect-head ID] [--json]\n       crease pr comment ID --body TEXT [--expect-head ID] [--json]\n       crease pr merge ID [--wait] [--expect-head ID] [--json]\n\nUse the full published source commit ID to pin a reviewed revision.",
+	"job":        "job ID [--wait] [--json]",
+	"policy":     "policy checks|protect [list|set NAME...|clear] [--json]\n\nAdmins can replace the required checks or the set of protected branches. Protected branches require pull requests.",
+	"check":      "check JOB [--name NAME --head CANDIDATE --status pending|success|failure] [--json]",
 	"version":    "version [--json]",
 	"worktree":   "worktree add -b NAME DIRECTORY [REF] [--json]\n       crease worktree collect DIRECTORY [--expect-head ID] [--expect-previous ID] [--json]\n\nAdd uses a new directory outside the repository. Collect imports commits only. It leaves the current checkout unchanged.",
 	"key":        "key [show|share|copy|fingerprint]\n       crease key init [--file PRIVATE_KEY_FILE] [--comment TEXT]\n       crease key use PRIVATE_KEY_FILE\n\nshare prints and copies only the public key. The private key stays on this computer.",
-	"access":     "access grant [PUBLIC_KEY|FILE|-] [--clipboard] [--role read|write|admin]\n       crease access revoke [PUBLIC_KEY|FILE|-] [--clipboard]\n       crease access list\n\nOmit the key to paste a public key interactively. The default role is read.",
+	"access":     "access grant [PUBLIC_KEY|FILE|-] [--clipboard] [--role read|write|admin] [--json]\n       crease access revoke [PUBLIC_KEY|FILE|-] [--clipboard] [--json]\n       crease access list [--json]\n\nOmit the key to paste a public key interactively. The default role is read.",
 	"init":       "init [-b BRANCH] [-q] [DIRECTORY]",
 	"add":        "add [-A|--all] [--] PATH...",
 	"status":     "status [-sb] [--porcelain[=v1]] [-z] | --json",

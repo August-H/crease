@@ -12,6 +12,8 @@ import (
 )
 
 const Version = 1
+
+const ReviewCapability = "review-context-v1"
 const MaxFrame = 16 << 20
 const MaxBatch = 128
 
@@ -78,7 +80,20 @@ type Check struct {
 	Status    string `json:"status"`
 	Candidate string `json:"candidate"`
 }
+
+// Review is returned only by pr_inspect. Legacy peers reject unknown fields
+// on ordinary pr_get responses and must continue receiving the old shape.
+type Review struct {
+	TargetHead string  `json:"target_head"`
+	Protected  bool    `json:"protected"`
+	Approvals  int     `json:"approvals"`
+	CanEnqueue bool    `json:"can_enqueue"`
+	Job        *Job    `json:"job"`
+	Checks     []Check `json:"checks"`
+}
+
 type Response struct {
+	Review       *Review                 `json:"review,omitempty"`
 	Version      int                     `json:"version"`
 	Error        string                  `json:"error,omitempty"`
 	Refs         map[string]string       `json:"refs,omitempty"`
