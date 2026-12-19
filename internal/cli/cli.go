@@ -55,7 +55,7 @@ Local commands:
   recover                          Finish an interrupted workspace update
   sparse [set PATH...|clear]        Select materialized paths, or restore all
   config user.name|user.email NAME Set repository-local authorship
-  fsck                             Verify cached objects and report deferred blobs
+  fsck                             Verify all local branches offline; report deferred blobs
   monitor start|stop|status|run    Manage the optional local filesystem monitor
   key init|use|show|share|copy      Create, select, or share your SSH public key
 
@@ -162,7 +162,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return a.printHelp(command)
 	}
-	if _, known := usages[command]; !known && !strings.Contains(" serve access pr job policy check backup restore-server fsck sparse monitor recover untrack ", " "+command+" ") {
+	if _, known := usages[command]; !known && !strings.Contains(" serve access pr job policy check backup restore-server sparse monitor recover untrack ", " "+command+" ") {
 		return fmt.Errorf("'%s' is not a crease command. See 'crease --help'", command)
 	}
 	switch command {
@@ -317,24 +317,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 		}
 		return e
 	case "fsck":
-		head, e := w.Head()
-		if e != nil {
-			return e
-		}
-		ids, e := syncer.Inventory(w.Store, head)
-		if e != nil {
-			return e
-		}
-		deferred := 0
-		for _, id := range ids {
-			if _, e = w.Store.Verify(id); os.IsNotExist(e) {
-				deferred++
-			} else if e != nil {
-				return e
-			}
-		}
-		fmt.Fprintf(out, "Verified %d cached objects; %d historical blobs deferred\n", len(ids)-deferred, deferred)
-		return nil
+		return a.fsck(w, args)
 	default:
 		return fmt.Errorf("unknown command %q; run crease help", command)
 	}
@@ -1148,4 +1131,78 @@ func (a *app) pr(w *workspace.Workspace, args []string) error {
 		}
 	}
 	return nil
+}
+
+type fsckResult struct {
+	Verified int
+	Deferred int
+}
+
+func (a *app) fsck(w *workspace.Workspace, args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: crease fsck")
+	}
+	res, err := fsckWorkspace(w, w.Store.Verify)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Verified %d cached objects; %d historical blobs deferred\n", res.Verified, res.Deferred)
+	return nil
+}
+
+func fsckWorkspace(w *workspace.Workspace, verify func(string) (model.Object, error)) (fsckResult, error) {
+	roots, err := localBranchRoots(w)
+	if err != nil {
+		return fsckResult{}, err
+	}
+	entries, err := syncer.InventoryRoots(w.Store, roots)
+	if err != nil {
+		return fsckResult{}, err
+	}
+	var res fsckResult
+	for _, entry := range entries {
+		obj, err := verify(entry.ID)
+		if err != nil {
+			if entry.Kind == "blob" && errors.Is(err, os.ErrNotExist) && !w.Store.Exists(entry.ID) {
+				res.Deferred++
+				continue
+			}
+			return fsckResult{}, formatFsckError(entry, err)
+		}
+		if obj.Type != entry.Kind {
+			return fsckResult{}, formatFsckError(entry, fmt.Errorf("incorrect object type %q (expected %q)", obj.Type, entry.Kind))
+		}
+		res.Verified++
+	}
+	return res, nil
+}
+
+func localBranchRoots(w *workspace.Workspace) ([]syncer.InventoryRoot, error) {
+	if _, err := w.Head(); err != nil {
+		return nil, err
+	}
+	rows, err := w.DB.Query(`SELECT name, head FROM branches ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, name`, w.Branch())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var roots []syncer.InventoryRoot
+	for rows.Next() {
+		var r syncer.InventoryRoot
+		if err := rows.Scan(&r.Name, &r.Head); err != nil {
+			return nil, err
+		}
+		roots = append(roots, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return roots, nil
+}
+
+func formatFsckError(entry syncer.InventoryEntry, err error) error {
+	if entry.Root != "" {
+		return fmt.Errorf("branch %s: %s %s: %w", entry.Root, entry.Kind, entry.ID, err)
+	}
+	return fmt.Errorf("%s %s: %w", entry.Kind, entry.ID, err)
 }
