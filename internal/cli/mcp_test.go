@@ -322,3 +322,30 @@ func TestMCPRefusesReplacementWorkspace(t *testing.T) {
 		t.Fatalf("replacement workspace accepted: %+v", r)
 	}
 }
+
+func TestMCPRelativeWorkerParentIsPinnedAtStartup(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "repo")
+	workers := filepath.Join(parent, "workers")
+	must(t, os.Mkdir(dir, 0755))
+	must(t, os.Mkdir(workers, 0755))
+	runLocalCLI(t, dir, "init")
+	put(t, dir, "base", "initial")
+	runLocalCLI(t, dir, "add", "base")
+	runLocalCLI(t, dir, "commit", "-m", "initial")
+	head := runLocalCLI(t, dir, "rev-parse", "HEAD")
+	client := openMCP(t, dir, true, filepath.Join("..", "workers"))
+	client.start()
+
+	// Replace the parent before the first worker call. A lazy identity lookup
+	// would compare the new directory to itself and create a worker there.
+	must(t, os.Rename(workers, filepath.Join(parent, "old-workers")))
+	must(t, os.Mkdir(workers, 0755))
+	r := client.call("worktree_add", map[string]any{"directory": "one", "branch": "agent/one", "base": head})
+	if !r.Result.IsError || !strings.Contains(r.Result.Content[0].Text, "worktree parent changed") {
+		t.Fatalf("replacement worker parent accepted: %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(workers, "one")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected worker in replacement directory: %v", err)
+	}
+}

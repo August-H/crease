@@ -129,10 +129,14 @@ func openCheckWorkspace(dir string) (*workspace.Workspace, error) {
 	}
 }
 
-// Stat the open file so the identity is captured immediately, including on
-// Windows where a path-based Stat may defer fetching the file ID.
 func checkState(root string) (os.FileInfo, error) {
-	f, err := os.Open(filepath.Join(root, ".crease", "state.db"))
+	return openedFileInfo(filepath.Join(root, ".crease", "state.db"))
+}
+
+// Stat the open handle so the identity is captured immediately, including on
+// Windows where a path-based Stat may defer fetching the file ID.
+func openedFileInfo(path string) (os.FileInfo, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}

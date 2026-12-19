@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -1293,7 +1294,7 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 			if e != nil {
 				return e
 			}
-			if f != j.From[p] && f != j.To[p] {
+			if !matchesJournalFile(f, j.From[p]) && !matchesJournalFile(f, j.To[p]) {
 				return fmt.Errorf("path changed after interruption; save it elsewhere before recovering: %s", p)
 			}
 		}
@@ -1364,6 +1365,13 @@ func (w *Workspace) apply(j Journal, recovering bool) error {
 		}
 	}
 	return w.publishCheckout(j, tracked)
+}
+
+// A Windows scan infers executable mode from the previous checkout. During
+// an interrupted clone there may be no previous checkout to infer it from.
+// The blob must still match exactly. Publication retains the journal's mode.
+func matchesJournalFile(actual, recorded objectstore.File) bool {
+	return actual.ID == recorded.ID && (runtime.GOOS == "windows" || actual.Mode == recorded.Mode)
 }
 
 func (w *Workspace) finishCheckout(j Journal) error {
