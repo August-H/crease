@@ -2,6 +2,13 @@
 
 Crease uses familiar Git commands and terminal layouts for the supported operations below. It retains its own storage, SSH protocol, and commit behavior. Standard Git clients cannot use a Crease server.
 
+## Choose a workflow
+
+- Begin a session with [context](CONTEXT.md) or connect through [MCP](MCP.md). Run `crease help COMMAND` for exact arguments.
+- [Import an existing Git branch](GIT.md), then [assign isolated tasks](TASKS.md), submit committed changes and check the combined candidate. Use `@NAME` as a revision to inspect a submitted task.
+- [Select individual edits](HUNKS.md), [trace source lines](BLAME.md) or [apply and undo commits](REPLAY.md).
+- [Pin remote transfers](SYNC.md) and [review published revisions](REVIEW.md) over SSH.
+
 ## Commit behavior
 
 `crease add` tracks files. By default, `crease commit` includes every tracked change and deletion at commit time. Use `crease commit -m MESSAGE -- PATH...` to select tracked files or directories. There is no staging area, and editing a file after `add` includes those later edits in the commit. `commit -a` is accepted and has the same behavior as a normal Crease commit.
@@ -24,7 +31,7 @@ plan=$(printf '%s\n' "$proposal" | jq -er 'select(.committable) | .plan') || exi
 crease commit --json --expect-plan "$plan" -m "Handle empty input" -- src
 ```
 
-Paths after `--` are literal and relative to the command directory. Track new files with `add` first. Each commit selector must match a visible tracked path or a deletion. An empty scope, unmatched path, `-a` with paths, or partial merge resolution fails. Unrelated additions, edits, untracks and deletions stay pending. The scope covers whole files, so isolate work first if another writer will edit the same file.
+Paths after `--` are literal and relative to the command directory. Track new files with `add` first. Each commit selector must match a visible tracked path or a deletion. An empty scope, unmatched path, `-a` with paths, or partial merge resolution fails. Unrelated additions, edits, untracks and deletions stay pending. For mixed edits in one file, list IDs with `crease hunks --json -- FILE` and repeat `--hunk ID` on both preview and commit.
 
 A preview returns the exact `tree`, ordered `parents`, `branch`, `head`, `changes`, `committable` and an opaque `plan` ID. The default preview stores no new objects. Optional `--patch` adds the unified diff for that snapshot, may fetch missing historical contents and uses the 4 MiB diff output limit. Omit `--json` for non-UTF-8 patches. `--expect-plan` compares branch, parents and tree with the snapshot about to be published. The author and message can be chosen after review. A mismatch leaves refs and tracking unchanged and may cache unreferenced objects. Review a fresh proposal before retrying. For narrower checks, `--expect-branch NAME`, `--expect-head ID|unborn` and `--expect-tree ID` are independent. Success returns `id`, `tree`, `parents` and `branch`.
 
@@ -69,6 +76,7 @@ Each successful JSON command emits one object on stdout. Check exit status befor
 | `show --json [REF]` | Full log entry (`id`, `tree`, `parents`, `author`, `time`, `message`) plus changes from the first parent. `show REF:PATH` instead writes raw file bytes and can fetch one deferred blob. |
 | `branch --json` | `current`, local `branches` with nullable upstream names, and cached `remote` references named `origin/BRANCH`. |
 | `reflog --json` | Newest-first `entries` with `id`, `branch`, `old`, `head` and `time`. Default 20, maximum 10,000. |
+| `fsck --json` | Counts of `verified` cached objects and `deferred` blobs reachable from local branches, checkpoints, task bases, submissions and candidates. |
 | `checkpoint save/list/restore --json` | `id`, `branch`, `head`, `sparse`, `time` and `message`. List wraps these records in `checkpoints`. |
 
 ## Common commands
