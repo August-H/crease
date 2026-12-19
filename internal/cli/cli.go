@@ -949,10 +949,7 @@ func (a *app) merge(w *workspace.Workspace, ref string) error {
 				}
 			}
 		}
-		if err = w.BeginMerge(workspace.MergeState{Branch: w.Branch(), Head: head, Other: other, Ref: ref, Pending: temporary, Sparse: originalSparse}); err != nil {
-			return err
-		}
-		if err = w.Checkout(w.Branch(), temporary, false, false, selected); err != nil {
+		if err = w.StartMerge(workspace.MergeState{Branch: w.Branch(), Head: head, Other: other, Ref: ref, Pending: temporary, Sparse: originalSparse}, selected); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w; nonconflicting changes applied, conflicting paths retain this branch's contents. Resolve them, then run crease merge --continue or crease merge --abort", e)
