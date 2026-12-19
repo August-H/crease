@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -32,7 +33,7 @@ func TestGenerationSelectionAndPublicExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
 		t.Fatalf("private key permissions: %v", st.Mode())
 	}
 	if _, err = Generate(path, "again"); err == nil {
@@ -132,6 +133,9 @@ func TestPublicValidationAndNoClobber(t *testing.T) {
 		t.Fatal("private key created despite existing sidecar")
 	}
 	if err := os.Symlink(path, filepath.Join(root, "symlink")); err != nil {
+		if runtime.GOOS == "windows" {
+			return
+		}
 		t.Fatal(err)
 	}
 	if _, err := Generate(filepath.Join(root, "symlink"), ""); err == nil {

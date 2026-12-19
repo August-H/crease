@@ -150,14 +150,8 @@ func cloneFromStream(w *workspace.Workspace, branch string, full bool, receive c
 				}
 			}
 		} else {
-			snapshot, e := w.Store.Snapshot(header.Head)
-			if e != nil {
-				return e
-			}
-			for p, file := range snapshot {
-				if workspace.Selected(p, w.Sparse()) {
-					allowed[file.ID] = true
-				}
+			for _, id := range stage.WantedIDs() {
+				allowed[id] = true
 			}
 		}
 		timings.PrepareMS = Milliseconds(start)

@@ -211,7 +211,7 @@ func Dial(raw string, opts Options) (*Client, error) {
 		client.Close()
 		return fail(e)
 	}
-	c := &Client{client: client, session: session, in: in, out: out, agent: agentConn, Repo: r.Repo, conn: conn, Capabilities: map[string]bool{}}
+	c := &Client{client: client, session: session, in: in, out: bufio.NewReaderSize(out, 64<<10), agent: agentConn, Repo: r.Repo, conn: conn, Capabilities: map[string]bool{}}
 	// Legacy servers return a normal unsupported-operation error and remain usable.
 	if res, e := c.Call(protocol.Request{Op: "capabilities"}); e == nil {
 		for _, cap := range res.Capabilities {

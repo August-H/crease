@@ -5,6 +5,7 @@ import (
 	"crease/internal/model"
 	"encoding/binary"
 	"io"
+	"sync"
 	"testing"
 )
 
@@ -60,4 +61,34 @@ func FuzzRecord(f *testing.F) {
 	r, _ := Encode(model.Object{Type: "blob", Data: []byte("seed")}, nil)
 	f.Add(r)
 	f.Fuzz(func(t *testing.T, b []byte) { _, _ = Decode(b, nil) })
+}
+
+func TestPooledDecompressConcurrentAndCorruptSafety(t *testing.T) {
+	valid := model.Object{Type: "blob", Data: bytes.Repeat([]byte("pooled flate decode line\n"), 200)}
+	encoded, err := Encode(valid, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Clone(encoded)
+	corrupt[Header+2] ^= 0xff
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if _, err := Decode(corrupt, nil); err == nil {
+					t.Error("corrupt compressed record accepted")
+					return
+				}
+				got, err := Decode(encoded, nil)
+				if err != nil || !bytes.Equal(got.Data, valid.Data) {
+					t.Errorf("valid decode failed after corrupt decode: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

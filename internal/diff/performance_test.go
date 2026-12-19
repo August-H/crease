@@ -82,7 +82,7 @@ func TestLargeDiffHasApplicableContextHunks(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(dir, "file"), []byte(a.String()), 0644); e != nil {
 		t.Fatal(e)
 	}
-	cmd := exec.Command(git, "apply", "-")
+	cmd := exec.Command(git, "-c", "core.autocrlf=false", "apply", "-")
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(text)
 	if out, e := cmd.CombinedOutput(); e != nil {

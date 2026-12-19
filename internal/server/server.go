@@ -21,7 +21,6 @@ import (
 	"crease/internal/objectstore"
 	"crease/internal/protocol"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/sys/unix"
 )
 
 const schema = `
@@ -79,7 +78,7 @@ func Open(dir, ownerFile string) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+	if e = lockFile(f); e != nil {
 		f.Close()
 		return nil, errors.New("server data directory is already in use")
 	}
@@ -145,7 +144,7 @@ func Open(dir, ownerFile string) (*Server, error) {
 	}
 	return s, nil
 }
-func (s *Server) Close() { s.DB.Close(); unix.Flock(int(s.lock.Fd()), unix.LOCK_UN); s.lock.Close() }
+func (s *Server) Close() { s.DB.Close(); unlockFile(s.lock); s.lock.Close() }
 func (s *Server) Store(repo string) objectstore.Store {
 	if cached, ok := s.stores.Load(repo); ok {
 		return cached.(objectstore.Store)

@@ -21,7 +21,6 @@ import (
 
 	"crease/internal/model"
 	"crease/internal/objectstore"
-	"golang.org/x/sys/unix"
 )
 
 type Event struct {
@@ -137,10 +136,10 @@ func run(ctx context.Context, root string, open func(string) (watcher, error)) e
 		return e
 	}
 	defer lock.Close()
-	if e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
+	if e = lockFile(lock); e != nil {
 		return errors.New("a monitor is already running")
 	}
-	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	defer unlockFile(lock)
 	w, e := open(root)
 	if e != nil {
 		return e

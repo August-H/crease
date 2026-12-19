@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,8 +15,26 @@ import (
 
 func mockClipboard(t *testing.T) string {
 	t.Helper()
-	bin := t.TempDir()
 	data := filepath.Join(t.TempDir(), "clipboard")
+	if runtime.GOOS == "windows" {
+		prev := runClipboard
+		t.Cleanup(func() { runClipboard = prev })
+		runClipboard = func(read bool, public []byte) ([]byte, error) {
+			if read {
+				raw, err := os.ReadFile(data)
+				if err != nil {
+					return nil, err
+				}
+				if len(raw) > identity.MaxPublicKey {
+					return nil, errors.New("clipboard does not contain a single SSH public key")
+				}
+				return raw, nil
+			}
+			return nil, os.WriteFile(data, public, 0600)
+		}
+		return data
+	}
+	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	t.Setenv("CREASE_TEST_CLIPBOARD", data)
 	write := clipboardCommands(false)[0][0]

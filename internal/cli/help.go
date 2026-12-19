@@ -29,6 +29,7 @@ var usages = map[string]string{
 	"restore":   "restore [REF] [--force]",
 	"merge":     "merge REF | --continue | --abort",
 	"rev-parse": "rev-parse [--short] HEAD|REF | --show-toplevel | --is-inside-work-tree",
+	"fsck":      "fsck\n\nVerify commits, trees, and cached blobs reachable from all local branches offline.\nUnfetched historical and unselected sparse blobs are reported as deferred without network access.",
 }
 
 func (a *app) printHelp(command string) error {
@@ -43,7 +44,7 @@ func (a *app) printHelp(command string) error {
 		}
 		return nil
 	}
-	if strings.Contains(" serve access pr job policy check backup restore-server fsck sparse monitor recover untrack version ", " "+command+" ") {
+	if strings.Contains(" serve access pr job policy check backup restore-server sparse monitor recover untrack version ", " "+command+" ") {
 		fmt.Fprint(a.out, help)
 		return nil
 	}

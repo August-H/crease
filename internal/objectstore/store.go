@@ -25,14 +25,6 @@ type File struct {
 }
 type Snapshot map[string]File
 
-func SyncDir(dir string) error {
-	f, e := os.Open(dir)
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	return f.Sync()
-}
 func Atomic(file string, b []byte, mode os.FileMode) error {
 	dir := filepath.Dir(file)
 	if err := DurableMkdirAll(dir); err != nil {

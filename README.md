@@ -92,6 +92,21 @@ make check   # go vet, gofmt, race tests
 make stress  # Crease vs Git stress suite
 ```
 
+### CI and local reproduction
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pull requests and pushes to `main` with read-only permissions and disposable local fixtures: macOS (`macos-latest`), Debian (`debian:bookworm`), and Windows (`windows-latest`) jobs run Go checks, the filesystem monitor test (`kqueue` on macOS, `inotify` on Debian Linux, polling watcher on Windows), and the Python script test suite; Linux also runs a small stress smoke test and uploads its JSON and Markdown reports.
+
+Reproduce the CI checks locally:
+
+```sh
+make check
+go test -race -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace
+python3 -B -m unittest discover -s scripts
+make build
+python3 scripts/stress.py --files 20 --commits 21 --prs 8 --workers 4 --runs 2 --seed 417 --output "${TMPDIR:-/tmp}/crease-smoke.json"
+go run github.com/rhysd/actionlint/cmd/actionlint@latest .github/workflows/ci.yml
+```
+
 - [docs/CLI.md](docs/CLI.md): command reference and Git differences
 - [docs/FORMAT.md](docs/FORMAT.md): object format, pack storage, protocol, and monitor
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): benchmarks and stress suite

@@ -190,6 +190,14 @@ func (a *app) createBranch(w *workspace.Workspace, name, start string, change bo
 	if !model.ValidRef(name) {
 		return errors.New("invalid branch name")
 	}
+	var existing string
+	err := w.DB.QueryRow(`SELECT head FROM branches WHERE name=?`, name).Scan(&existing)
+	if err == nil {
+		return fmt.Errorf("a branch named '%s' already exists", name)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	head, err := w.Head()
 	if err != nil {
 		return err
@@ -200,23 +208,22 @@ func (a *app) createBranch(w *workspace.Workspace, name, start string, change bo
 			return err
 		}
 	}
-	if change {
-		if err = w.Clean(); err != nil {
-			return err
+	if !change {
+		if _, err = w.DB.Exec(`INSERT INTO branches VALUES (?,?)`, name, head); err != nil {
+			return fmt.Errorf("cannot create branch '%s': %w", name, err)
 		}
-		if err = a.ensure(w, head, w.Sparse()); err != nil {
-			return err
-		}
+		return nil
 	}
-	if _, err = w.DB.Exec(`INSERT INTO branches VALUES (?,?)`, name, head); err != nil {
-		return fmt.Errorf("cannot create branch '%s': %w", name, err)
+	if err = w.Clean(); err != nil {
+		return err
 	}
-	if change {
-		if err = w.Switch(name); err != nil {
-			return err
-		}
-		fmt.Fprintf(a.out, "Switched to a new branch '%s'\n", name)
+	if err = a.ensure(w, head, w.Sparse()); err != nil {
+		return err
 	}
+	if err = w.Checkout(name, head, true, false, w.Sparse()); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Switched to a new branch '%s'\n", name)
 	return nil
 }
 

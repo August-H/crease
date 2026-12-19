@@ -63,7 +63,7 @@ func (a *app) monitor(args []string) error {
 		cmd.Dir = root
 		cmd.Stdout = log
 		cmd.Stderr = log
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		detachProcess(cmd)
 		if e = cmd.Start(); e != nil {
 			return e
 		}

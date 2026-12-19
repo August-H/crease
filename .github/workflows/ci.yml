@@ -1,0 +1,290 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks-macos:
+    name: Native checks (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run Go checks
+        run: make check
+
+      - name: Verify native filesystem monitor test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/monitor-test.log"
+          go test -race -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace | tee "${log}"
+          grep -q '^--- PASS: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts ' "${log}"
+          ! grep -q '^--- SKIP: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts' "${log}"
+
+      - name: Run Python script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/python-tests.log"
+          python3 -B -m unittest discover -s scripts 2>&1 | tee "${log}"
+          python3 -B - "${log}" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not match or int(match.group(1)) < 6:
+              raise SystemExit(f"expected at least 6 Python tests, got:\n{text}")
+          if not re.search(r"^OK$", text, re.MULTILINE):
+              raise SystemExit(f"expected clean OK without skips, got:\n{text}")
+          PY
+
+  checks-debian:
+    name: Native checks (Debian)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Debian toolchain dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gcc \
+            git \
+            libc6-dev \
+            make \
+            openssh-client \
+            python3
+          rm -rf /var/lib/apt/lists/*
+          cat /etc/os-release
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go checks
+        run: make check
+
+      - name: Verify native filesystem monitor test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/monitor-test.log"
+          go test -race -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace | tee "${log}"
+          grep -q '^--- PASS: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts ' "${log}"
+          ! grep -q '^--- SKIP: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts' "${log}"
+
+      - name: Run Python script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/python-tests.log"
+          python3 -B -m unittest discover -s scripts 2>&1 | tee "${log}"
+          python3 -B - "${log}" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not match or int(match.group(1)) < 6:
+              raise SystemExit(f"expected at least 6 Python tests, got:\n{text}")
+          if not re.search(r"^OK$", text, re.MULTILINE):
+              raise SystemExit(f"expected clean OK without skips, got:\n{text}")
+          PY
+
+  checks-windows:
+    name: Native checks (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run Go checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          unformatted="$(gofmt -l cmd internal scripts/benchserver)"
+          if [ -n "${unformatted}" ]; then
+            printf 'Unformatted Go files:\n%s\n' "${unformatted}" >&2
+            exit 1
+          fi
+          go build -trimpath -o bin/crease.exe ./cmd/crease
+          go test -timeout 180s ./...
+
+      - name: Verify filesystem monitor test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/monitor-test.log"
+          go test -count=1 -v -run '^TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts$' ./internal/workspace | tee "${log}"
+          grep -q '^--- PASS: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts ' "${log}"
+          ! grep -q '^--- SKIP: TestMonitorTracksEditsRenamesUntrackedFilesAndRestarts' "${log}"
+
+      - name: Run Python script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/python-tests.log"
+          python -B -m unittest discover -s scripts 2>&1 | tee "${log}"
+          python -B - "${log}" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(r"^Ran (\d+) tests? in ", text, re.MULTILINE)
+          if not match or int(match.group(1)) < 6:
+              raise SystemExit(f"expected at least 6 Python tests, got:\n{text}")
+          if not re.search(r"^OK$", text, re.MULTILINE):
+              raise SystemExit(f"expected clean OK without skips, got:\n{text}")
+          PY
+
+  stress-smoke:
+    name: Linux stress smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build Crease binary
+        run: make build
+
+      - name: Run disposable stress smoke suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/stress.py \
+            --files 20 \
+            --commits 21 \
+            --prs 8 \
+            --workers 4 \
+            --runs 2 \
+            --seed 417 \
+            --output "$RUNNER_TEMP/smoke.json"
+
+      - name: Upload stress smoke reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-smoke-report
+          path: |
+            ${{ runner.temp }}/smoke.json
+            ${{ runner.temp }}/smoke.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Verify stress smoke report assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - "$RUNNER_TEMP/smoke.json" "$RUNNER_TEMP/smoke.md" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          json_path = pathlib.Path(sys.argv[1])
+          md_path = pathlib.Path(sys.argv[2])
+
+          if not json_path.is_file() or json_path.stat().st_size == 0:
+              raise SystemExit(f"missing or empty JSON report: {json_path}")
+          if not md_path.is_file() or md_path.stat().st_size == 0:
+              raise SystemExit(f"missing or empty Markdown report: {md_path}")
+
+          data = json.loads(json_path.read_text(encoding="utf-8"))
+          if data.get("status") != "passed":
+              raise SystemExit(f"unexpected status: {data.get('status')!r}")
+
+          counts = data.get("persistent_counts", {})
+          for key in ("prs", "comments", "approvals", "jobs"):
+              if counts.get(key) != 8:
+                  raise SystemExit(f"expected persistent_counts[{key!r}] == 8, got {counts.get(key)!r}")
+
+          metrics = data.get("metrics", {})
+          for tool in ("crease", "git"):
+              fsck_count = metrics.get(tool, {}).get("fsck_final_clone", {}).get("count", 0)
+              if fsck_count < 1:
+                  raise SystemExit(f"missing {tool} fsck_final_clone metric")
+
+          checks = data.get("checks", [])
+          if not any("fsck" in check for check in checks):
+              raise SystemExit(f"missing fsck verification in checks: {checks!r}")
+          if not any("SQLite integrity" in check for check in checks):
+              raise SystemExit(f"missing SQLite integrity verification in checks: {checks!r}")
+
+          md_text = md_path.read_text(encoding="utf-8")
+          if "Status: **passed**" not in md_text:
+              raise SystemExit("Markdown report does not record passed status")
+
+          print(
+              f"Verified smoke report: status={data['status']}, "
+              f"persistent_counts={counts}, checks={len(checks)}"
+          )
+          PY

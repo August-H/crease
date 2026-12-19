@@ -1,21 +1,17 @@
 package workspace
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 
 	"crease/internal/model"
 	"crease/internal/objectstore"
-	"golang.org/x/sys/unix"
 )
 
 const cloneMemoryLimit = 64 << 20
@@ -34,6 +30,7 @@ type CloneCheckout struct {
 	stage    string
 	journal  Journal
 	paths    []string
+	dirs     []string
 	byID     map[string][]string
 	files    map[string]string
 	received map[string]bool
@@ -48,8 +45,10 @@ type CloneCheckout struct {
 	err      error
 	Workers  int
 	SyncMS   float64
-	// Test interruptions after a particular working path has been published.
-	afterPublish func(string) error
+	// Test seams for publication interruption, races, and rename fallback.
+	afterPublish  func(string) error
+	beforePublish func() error
+	renameFn      func(int, string, int, string) error
 }
 
 func (w *Workspace) PrepareClone(branch, head string, sparse []string) (*CloneCheckout, error) {
@@ -98,8 +97,23 @@ func (w *Workspace) PrepareClone(branch, head string, sparse []string) (*CloneCh
 		c.byID[f.ID] = append(c.byID[f.ID], p)
 	}
 	sort.Strings(c.paths)
-	for i, p := range c.paths {
-		c.files[p] = path.Join(c.stage, strconv.Itoa(i))
+	dirSet := map[string]bool{}
+	for _, p := range c.paths {
+		c.files[p] = path.Join(c.stage, p)
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			dirSet[d] = true
+		}
+	}
+	c.dirs = make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		c.dirs = append(c.dirs, d)
+	}
+	sort.Strings(c.dirs)
+	for _, d := range c.dirs {
+		if e = c.root.MkdirAll(path.Join(c.stage, d), 0700); e != nil {
+			c.Close()
+			return nil, e
+		}
 	}
 	c.Workers = min(8, max(1, runtime.GOMAXPROCS(0)), max(1, len(c.paths)))
 	c.jobs = make(chan cloneBlob, c.Workers)
@@ -113,6 +127,15 @@ func (w *Workspace) PrepareClone(branch, head string, sparse []string) (*CloneCh
 
 // Wants reports whether a blob belongs to the selected current snapshot.
 func (c *CloneCheckout) Wants(id string) bool { return len(c.byID[id]) != 0 }
+
+// WantedIDs returns the unique blob IDs required by the selected snapshot.
+func (c *CloneCheckout) WantedIDs() []string {
+	ids := make([]string, 0, len(c.byID))
+	for id := range c.byID {
+		ids = append(ids, id)
+	}
+	return ids
+}
 
 // AddVerified accepts an immutable payload checked by Store.ImportObject or Get.
 // The caller must not modify data until Wait completes. Queued and active blob
@@ -208,7 +231,7 @@ func (c *CloneCheckout) Wait() error {
 			go func() {
 				defer workers.Done()
 				for p := range jobs {
-					f, e := c.root.Open(c.files[p])
+					f, e := c.root.OpenFile(c.files[p], os.O_RDWR, 0)
 					if e == nil {
 						e = errors.Join(f.Sync(), f.Close())
 					}
@@ -238,99 +261,6 @@ func (c *CloneCheckout) PeakBytes() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.peak
-}
-
-// Publish never trusts staging files during recovery. Once the journal exists,
-// the ordinary recovery path can recreate every file from canonical objects.
-func (c *CloneCheckout) Publish() error {
-	if e := c.Wait(); e != nil {
-		return e
-	}
-	if e := c.w.Store.Flush(); e != nil {
-		return e
-	}
-	for _, p := range c.paths {
-		if _, e := c.w.SafePath(p); e != nil {
-			return e
-		}
-		if _, e := c.root.Lstat(p); !os.IsNotExist(e) {
-			if e != nil {
-				return e
-			}
-			return fmt.Errorf("untracked path would be overwritten: %s", p)
-		}
-	}
-	b, e := json.Marshal(c.journal)
-	if e != nil {
-		return e
-	}
-	if e = objectstore.Atomic(filepath.Join(c.w.Root, ".crease", "journal.json"), b, 0600); e != nil {
-		return e
-	}
-	dirs := map[string]bool{"": true}
-	for _, p := range c.paths {
-		for d := path.Dir(p); d != "."; d = path.Dir(d) {
-			dirs[d] = true
-		}
-	}
-	ordered := make([]string, 0, len(dirs))
-	for d := range dirs {
-		ordered = append(ordered, d)
-	}
-	sort.Strings(ordered)
-	for _, d := range ordered {
-		if d != "" {
-			if e = c.root.MkdirAll(d, 0700); e != nil {
-				return e
-			}
-		}
-	}
-	// Reuse anchored, no-follow directory descriptors instead of resolving all
-	// parent components for each link and directory flush. Revalidate identities
-	// before metadata publication, as in the workspace scanner.
-	scan, e := c.w.newScan()
-	if e != nil {
-		return e
-	}
-	defer scan.close()
-	source, e := c.root.Open(c.stage)
-	if e != nil {
-		return e
-	}
-	defer source.Close()
-	for _, p := range c.paths {
-		parent, name, e := scan.parent(p)
-		if e != nil {
-			return e
-		}
-		// Linkat is atomic and never replaces an existing working file.
-		if e = unix.Linkat(int(source.Fd()), path.Base(c.files[p]), parent, name, 0); e != nil {
-			return e
-		}
-		if c.afterPublish != nil {
-			if e = c.afterPublish(p); e != nil {
-				return e
-			}
-		}
-	}
-	if e = scan.check(); e != nil {
-		return e
-	}
-	// Child directories and their contents become durable before their parents.
-	sort.Sort(sort.Reverse(sort.StringSlice(ordered)))
-	for _, d := range ordered {
-		fd, e := scan.directory(d)
-		if e != nil {
-			return e
-		}
-		if e = unix.Fsync(fd); e != nil {
-			return e
-		}
-	}
-	if e = scan.check(); e != nil {
-		return e
-	}
-	return c.w.finishCheckout(c.journal)
 }
 
 // Close drains workers before removing private staging data. Published files

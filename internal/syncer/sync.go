@@ -93,60 +93,125 @@ func Download(c *transport.Client, store objectstore.Store, ids []string, hints 
 	return store.Flush()
 }
 
-// Inventory traverses all history metadata but does not require historical blobs
-// to be cached locally. This supports incremental pushes from partial clones.
-func Inventory(store objectstore.Store, head string) ([]string, error) {
-	return inventorySince(store, head, nil, nil)
+// InventoryRoot identifies a commit root for inventory traversal. Name is
+// optional branch context included in error messages when present.
+type InventoryRoot struct {
+	Name string
+	Head string
 }
+
+// InventoryEntry is a unique object discovered while traversing history.
+type InventoryEntry struct {
+	ID   string
+	Kind string
+	Root string
+}
+
+// Inventory traverses all history metadata from one or more heads without
+// requiring historical blobs to be cached locally. Shared history is
+// deduplicated across heads. This supports incremental pushes from partial
+// clones as well as multi-root verification.
+func Inventory(store objectstore.Store, heads ...string) ([]string, error) {
+	roots := make([]InventoryRoot, len(heads))
+	for i, head := range heads {
+		roots[i] = InventoryRoot{Head: head}
+	}
+	entries, e := inventoryEntries(store, roots, nil, nil)
+	if e != nil {
+		return nil, e
+	}
+	return inventoryIDs(entries), nil
+}
+
+// InventoryRoots traverses the union of the given commit roots offline,
+// deduplicating shared history and retaining each object's expected type and
+// originating root name. Required metadata (commits and trees) is loaded and
+// validated; blobs are listed without requiring local presence.
+func InventoryRoots(store objectstore.Store, roots []InventoryRoot) ([]InventoryEntry, error) {
+	return inventoryEntries(store, roots, nil, nil)
+}
+
 func inventorySince(store objectstore.Store, head string, stop, trees map[string]bool) ([]string, error) {
-	queue := []struct {
-		id, kind string
-		depth    int
-	}{{head, "commit", 0}}
+	entries, e := inventoryEntries(store, []InventoryRoot{{Head: head}}, stop, trees)
+	if e != nil {
+		return nil, e
+	}
+	return inventoryIDs(entries), nil
+}
+
+func inventoryIDs(entries []InventoryEntry) []string {
+	out := make([]string, len(entries))
+	for i, en := range entries {
+		out[i] = en.ID
+	}
+	return out
+}
+
+func inventoryError(root, kind, id string, err error) error {
+	if root != "" {
+		return fmt.Errorf("branch %s: %s %s: %w", root, kind, id, err)
+	}
+	return fmt.Errorf("%s %s: %w", kind, id, err)
+}
+
+func inventoryEntries(store objectstore.Store, roots []InventoryRoot, stop, trees map[string]bool) ([]InventoryEntry, error) {
+	type item struct {
+		id, kind, root string
+		depth          int
+	}
+	queue := make([]item, 0, len(roots))
+	for i := len(roots) - 1; i >= 0; i-- {
+		if roots[i].Head != "" {
+			queue = append(queue, item{id: roots[i].Head, kind: "commit", root: roots[i].Name})
+		}
+	}
 	seen := map[string]string{}
-	var out []string
+	var out []InventoryEntry
 	for len(queue) > 0 {
 		w := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
 		if w.id == "" || (w.kind == "commit" && stop[w.id]) || (w.kind == "tree" && trees[w.id]) {
 			continue
 		}
+		if w.depth > 100 {
+			return nil, inventoryError(w.root, w.kind, w.id, errors.New("repository graph exceeds limits"))
+		}
 		if kind, ok := seen[w.id]; ok {
 			if kind != w.kind {
-				return nil, errors.New("inconsistent object type")
+				return nil, inventoryError(w.root, w.kind, w.id, errors.New("inconsistent object type"))
 			}
 			continue
 		}
-		if len(seen) > 2_000_000 || w.depth > 100 {
-			return nil, errors.New("repository graph exceeds limits")
+		if len(seen) > 2_000_000 {
+			return nil, inventoryError(w.root, w.kind, w.id, errors.New("repository graph exceeds limits"))
 		}
 		seen[w.id] = w.kind
-		out = append(out, w.id)
+		out = append(out, InventoryEntry{ID: w.id, Kind: w.kind, Root: w.root})
 		if w.kind == "blob" {
 			continue
 		}
 		o, e := store.Get(w.id)
 		if e != nil {
-			return nil, e
+			return nil, inventoryError(w.root, w.kind, w.id, e)
 		}
 		if o.Type != w.kind {
-			return nil, errors.New("incorrect object type")
+			return nil, inventoryError(w.root, w.kind, w.id, errors.New("incorrect object type"))
 		}
 		switch o.Type {
 		case "commit":
-			cm, _ := o.Commit()
-			queue = append(queue, struct {
-				id, kind string
-				depth    int
-			}{cm.Tree, "tree", 0})
+			cm, e := o.Commit()
+			if e != nil {
+				return nil, inventoryError(w.root, w.kind, w.id, e)
+			}
+			queue = append(queue, item{id: cm.Tree, kind: "tree", root: w.root})
 			for _, p := range cm.Parents {
-				queue = append(queue, struct {
-					id, kind string
-					depth    int
-				}{p, "commit", 0})
+				queue = append(queue, item{id: p, kind: "commit", root: w.root})
 			}
 		case "tree":
-			t, _ := o.Tree()
+			t, e := o.Tree()
+			if e != nil {
+				return nil, inventoryError(w.root, w.kind, w.id, e)
+			}
 			for _, en := range t.Entries {
 				kind := "blob"
 				depth := 0
@@ -154,14 +219,11 @@ func inventorySince(store objectstore.Store, head string, stop, trees map[string
 					kind = "tree"
 					depth = w.depth + 1
 				}
-				queue = append(queue, struct {
-					id, kind string
-					depth    int
-				}{en.ID, kind, depth})
+				queue = append(queue, item{id: en.ID, kind: kind, root: w.root, depth: depth})
 			}
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 

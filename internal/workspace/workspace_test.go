@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -216,11 +217,13 @@ func TestFileCacheDoesNotHideSameSizeEdits(t *testing.T) {
 	if first.ID == changed.ID {
 		t.Fatal("cache hid a same-size edit with restored mtime")
 	}
-	check(t, os.Chmod(filepath.Join(w.Root, "a"), 0755))
-	exec, e := w.ReadFile("a")
-	check(t, e)
-	if exec.Mode != "exec" {
-		t.Fatal("cache hid executable-bit change")
+	if runtime.GOOS != "windows" {
+		check(t, os.Chmod(filepath.Join(w.Root, "a"), 0755))
+		exec, e := w.ReadFile("a")
+		check(t, e)
+		if exec.Mode != "exec" {
+			t.Fatal("cache hid executable-bit change")
+		}
 	}
 }
 func TestCommitDoesNotPublishWhenPackFlushFails(t *testing.T) {
@@ -239,4 +242,214 @@ func TestCommitDoesNotPublishWhenPackFlushFails(t *testing.T) {
 	}
 	check(t, os.Remove(filepath.Join(w.Store.Dir, "packs")))
 	commit(t, w, "retry")
+}
+
+func writeMode(t *testing.T, w *Workspace, p, s string, mode os.FileMode) {
+	t.Helper()
+	file := filepath.Join(w.Root, filepath.FromSlash(p))
+	if e := os.MkdirAll(filepath.Dir(file), 0755); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(file, []byte(s), mode); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Chmod(file, mode); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func assertFileBytesAndMode(t *testing.T, root, rel, wantBytes string, wantMode os.FileMode) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	b, e := os.ReadFile(full)
+	if e != nil {
+		t.Fatalf("read %s: %v", rel, e)
+	}
+	if string(b) != wantBytes {
+		t.Fatalf("%s bytes = %q, want %q", rel, string(b), wantBytes)
+	}
+	st, e := os.Lstat(full)
+	if e != nil {
+		t.Fatalf("stat %s: %v", rel, e)
+	}
+	if runtime.GOOS != "windows" {
+		if got := st.Mode().Perm(); got != wantMode {
+			t.Fatalf("%s mode = %04o, want %04o", rel, got, wantMode)
+		}
+	}
+}
+
+func TestUntrackUnicodeAndSpecialDirectories(t *testing.T) {
+	cases := []struct {
+		name     string
+		target   string
+		siblings []string
+	}{
+		{"ascii", "ascii", []string{"ascii2", "ascii0", "ascii-extra"}},
+		{"cjk", "東京", []string{"東京2", "東京0"}},
+		{"emoji", "🚀", []string{"🚀2", "🚀0"}},
+		{"wildcards", "dir%100_a", []string{"dir%100_a2", "dir%100_a0", "dirX100Ya"}},
+		{"nested_multilingual", "docs/東京/café/🚀", []string{"docs/東京/café/🚀2", "docs/東京/café/🚀0", "docs/東京/café2"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "work")
+			w, e := Init(root)
+			check(t, e)
+
+			targetFiles := []struct {
+				path string
+				body string
+				mode os.FileMode
+			}{
+				{tc.target + "/nested/item", "target-regular\n", 0644},
+				{tc.target + "/nested/deep/run.sh", "#!/bin/sh\necho hi\n", 0755},
+			}
+			for _, f := range targetFiles {
+				writeMode(t, w, f.path, f.body, f.mode)
+			}
+			var siblingFiles []string
+			for _, sib := range tc.siblings {
+				p := sib + "/nested/item"
+				writeMode(t, w, p, "sibling-"+sib+"\n", 0644)
+				siblingFiles = append(siblingFiles, p)
+			}
+
+			check(t, w.Add([]string{"."}, w.Root))
+			commit(t, w, "base")
+
+			check(t, w.Untrack(tc.target))
+			for _, f := range targetFiles {
+				assertFileBytesAndMode(t, w.Root, f.path, f.body, f.mode)
+			}
+			for i, p := range siblingFiles {
+				assertFileBytesAndMode(t, w.Root, p, "sibling-"+tc.siblings[i]+"\n", 0644)
+			}
+
+			head := commit(t, w, "untrack "+tc.target)
+			w.Close()
+
+			// Reopen workspace and verify committed snapshot excludes every target descendant.
+			w, e = Find(root)
+			check(t, e)
+			snap, e := w.CommittedSnapshot(head)
+			check(t, e)
+			for _, f := range targetFiles {
+				if _, ok := snap[f.path]; ok {
+					t.Fatalf("removed target %s still in committed snapshot", f.path)
+				}
+				assertFileBytesAndMode(t, w.Root, f.path, f.body, f.mode)
+			}
+			for _, p := range siblingFiles {
+				if _, ok := snap[p]; !ok {
+					t.Fatalf("sibling %s missing from committed snapshot", p)
+				}
+			}
+
+			// Edit targets and add an unrelated file; no removed target may reappear.
+			for _, f := range targetFiles {
+				writeMode(t, w, f.path, "edited-"+f.body, f.mode)
+			}
+			writeMode(t, w, "unrelated.txt", "later\n", 0644)
+			check(t, w.Add([]string{"unrelated.txt"}, w.Root))
+			laterHead := commit(t, w, "unrelated")
+			w.Close()
+
+			w, e = Find(root)
+			check(t, e)
+			defer w.Close()
+			laterSnap, e := w.CommittedSnapshot(laterHead)
+			check(t, e)
+			if _, ok := laterSnap["unrelated.txt"]; !ok {
+				t.Fatal("unrelated.txt missing from later commit")
+			}
+			for _, f := range targetFiles {
+				if _, ok := laterSnap[f.path]; ok {
+					t.Fatalf("removed target %s reappeared after later commit", f.path)
+				}
+				assertFileBytesAndMode(t, w.Root, f.path, "edited-"+f.body, f.mode)
+			}
+			for _, p := range siblingFiles {
+				if _, ok := laterSnap[p]; !ok {
+					t.Fatalf("sibling %s missing after later commit", p)
+				}
+			}
+		})
+	}
+}
+
+func TestUntrackValidationAndExactFile(t *testing.T) {
+	w := initWorkspace(t)
+
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"../outside",
+		"/abs",
+		"a//b",
+		"a/",
+		`a\b`,
+		".crease",
+		".crease/state.db",
+		".git/config",
+		"\xff",
+		"a\nb",
+		"a:b",
+		"CON",
+	}
+	for _, p := range invalid {
+		if e := w.Untrack(p); e == nil {
+			t.Fatalf("Untrack accepted invalid path %q", p)
+		}
+	}
+
+	files := []struct {
+		path string
+		body string
+		mode os.FileMode
+	}{
+		{"a", "exact-ascii\n", 0755},
+		{"ab", "sibling-ab\n", 0644},
+		{"a0", "sibling-a0\n", 0644},
+		{"東京/a", "exact-cjk\n", 0755},
+		{"東京/ab", "sibling-cjk-ab\n", 0644},
+		{"東京/a0", "sibling-cjk-a0\n", 0644},
+		{"東京/a-2", "sibling-cjk-dash\n", 0644},
+		{"🚀/item", "exact-emoji\n", 0755},
+		{"🚀/item2", "sibling-emoji\n", 0644},
+		{"dir%100_a/f", "exact-wildcard\n", 0755},
+		{"dir%100_a/f2", "sibling-wildcard-f2\n", 0644},
+		{"dirX100Ya/f", "sibling-wildcard-other\n", 0644},
+	}
+	for _, f := range files {
+		writeMode(t, w, f.path, f.body, f.mode)
+	}
+	check(t, w.Add([]string{"."}, w.Root))
+	commit(t, w, "base")
+
+	removed := map[string]bool{
+		"a":           true,
+		"東京/a":        true,
+		"🚀/item":      true,
+		"dir%100_a/f": true,
+	}
+	for p := range removed {
+		check(t, w.Untrack(p))
+	}
+	head := commit(t, w, "untrack exact files")
+	snap, e := w.CommittedSnapshot(head)
+	check(t, e)
+
+	for _, f := range files {
+		assertFileBytesAndMode(t, w.Root, f.path, f.body, f.mode)
+		_, inSnap := snap[f.path]
+		if removed[f.path] && inSnap {
+			t.Fatalf("exact file %s still in snapshot", f.path)
+		}
+		if !removed[f.path] && !inSnap {
+			t.Fatalf("sibling file %s unexpectedly removed from snapshot", f.path)
+		}
+	}
 }

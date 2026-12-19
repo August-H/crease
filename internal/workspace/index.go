@@ -103,6 +103,9 @@ func (w *Workspace) loadIndex() error {
 				discovered = append(discovered, r.path())
 			}
 			if r.err == nil && r.Len() == 0 && generation >= 0 && (head == "" || model.ValidID(head)) && sort.StringsAreSorted(tracked) {
+				if !sort.StringsAreSorted(discovered) {
+					sort.Strings(discovered)
+				}
 				w.indexGeneration = generation
 				w.baseID = head
 				w.base = base
