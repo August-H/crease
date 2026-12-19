@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -71,14 +72,45 @@ type Journal struct {
 }
 type MergeState struct {
 	Branch, Head, Other, Ref string
+	Pending                  string
 	Sparse                   []string
 }
 
+func (w *Workspace) validateMergeState(m MergeState) error {
+	if !model.ValidRef(m.Branch) || !model.ValidID(m.Head) || !model.ValidID(m.Other) || !model.ValidID(m.Pending) {
+		return errors.New("invalid pending merge")
+	}
+	for _, p := range m.Sparse {
+		if !model.ValidPath(p) {
+			return errors.New("invalid pending merge")
+		}
+	}
+	c, e := w.Store.Commit(m.Pending)
+	if e != nil {
+		return fmt.Errorf("invalid pending merge: %w", e)
+	}
+	if len(c.Parents) != 2 || c.Parents[0] != m.Head || c.Parents[1] != m.Other {
+		return errors.New("invalid pending merge")
+	}
+	if _, e = w.Store.Snapshot(m.Pending); e != nil {
+		return fmt.Errorf("invalid pending merge: %w", e)
+	}
+	return nil
+}
+
 func (w *Workspace) MergeState() (*MergeState, error) {
-	b, e := os.ReadFile(filepath.Join(w.Root, ".crease", "merge.json"))
+	file := filepath.Join(w.Root, ".crease", "merge.json")
+	st, e := os.Lstat(file)
 	if os.IsNotExist(e) {
 		return nil, nil
 	}
+	if e != nil {
+		return nil, e
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("invalid pending merge")
+	}
+	b, e := os.ReadFile(file)
 	if e != nil {
 		return nil, e
 	}
@@ -86,16 +118,25 @@ func (w *Workspace) MergeState() (*MergeState, error) {
 	if e = json.Unmarshal(b, &m); e != nil {
 		return nil, e
 	}
-	if !model.ValidRef(m.Branch) || !model.ValidID(m.Head) || !model.ValidID(m.Other) {
-		return nil, errors.New("invalid pending merge")
+	if e = w.validateMergeState(m); e != nil {
+		return nil, e
 	}
 	return &m, nil
 }
 func (w *Workspace) BeginMerge(m MergeState) error {
+	if e := w.Ready(); e != nil {
+		return e
+	}
 	if old, e := w.MergeState(); e != nil {
 		return e
 	} else if old != nil {
 		return errors.New("a merge is already pending")
+	}
+	if e := w.validateMergeState(m); e != nil {
+		return e
+	}
+	if e := w.Store.Flush(); e != nil {
+		return e
 	}
 	b, e := json.Marshal(m)
 	if e != nil {
@@ -112,6 +153,32 @@ func (w *Workspace) ClearMerge() error {
 		return e
 	}
 	return objectstore.SyncDir(filepath.Join(w.Root, ".crease"))
+}
+func (w *Workspace) AbortMerge() error {
+	if e := w.Ready(); e != nil {
+		return e
+	}
+	m, e := w.MergeState()
+	if e != nil {
+		return e
+	}
+	if m == nil {
+		return errors.New("no merge is pending")
+	}
+	if m.Branch != w.Branch() {
+		return errors.New("pending merge belongs to a different branch")
+	}
+	head, e := w.Head()
+	if e != nil {
+		return e
+	}
+	if m.Head != head {
+		return errors.New("branch changed during pending merge")
+	}
+	if e = w.Checkout(m.Branch, m.Head, false, true, m.Sparse); e != nil {
+		return e
+	}
+	return w.ClearMerge()
 }
 
 func Init(dir string) (*Workspace, error) {
@@ -475,12 +542,40 @@ func (w *Workspace) CommittedSnapshot(head string) (objectstore.Snapshot, error)
 }
 func (w *Workspace) Snapshot() (objectstore.Snapshot, error)        { return w.workingSnapshot(true) }
 func (w *Workspace) InspectSnapshot() (objectstore.Snapshot, error) { return w.workingSnapshot(false) }
+func (w *Workspace) workingBase(head string) (objectstore.Snapshot, error) {
+	pending, e := w.MergeState()
+	if e != nil {
+		return nil, e
+	}
+	if pending != nil {
+		if pending.Branch != w.Branch() {
+			return nil, errors.New("pending merge belongs to a different branch")
+		}
+		if pending.Head == head {
+			return w.Store.Snapshot(pending.Pending)
+		}
+		if head == "" {
+			return nil, errors.New("branch changed during pending merge")
+		}
+		c, e := w.Store.Commit(head)
+		if e != nil {
+			return nil, e
+		}
+		if len(c.Parents) != 2 || c.Parents[0] != pending.Head || c.Parents[1] != pending.Other {
+			return nil, errors.New("branch changed during pending merge")
+		}
+	}
+	return w.baseSnapshot(head)
+}
 func (w *Workspace) workingSnapshot(persist bool) (objectstore.Snapshot, error) {
 	head, e := w.Head()
 	if e != nil {
 		return nil, e
 	}
-	base, e := w.baseSnapshot(head)
+	if _, e = w.baseSnapshot(head); e != nil {
+		return nil, e
+	}
+	base, e := w.workingBase(head)
 	if e != nil {
 		return nil, e
 	}
@@ -566,11 +661,15 @@ func (w *Workspace) Status() ([]Change, error) {
 	if e != nil {
 		return nil, e
 	}
+	workBase, e := w.workingBase(head)
+	if e != nil {
+		return nil, e
+	}
 	tracked, e := w.Tracked()
 	if e != nil {
 		return nil, e
 	}
-	current, e := w.snapshotFrom(base, tracked, false)
+	current, e := w.snapshotFrom(workBase, tracked, false)
 	if e != nil {
 		return nil, e
 	}
@@ -642,11 +741,17 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 			return "", errors.New("pending merge belongs to a different branch")
 		}
 		if pending.Head != head {
+			if head == "" {
+				return "", errors.New("branch changed during pending merge")
+			}
 			c, e := w.Store.Commit(head)
 			if e != nil {
 				return "", e
 			}
 			if len(c.Parents) == 2 && c.Parents[0] == pending.Head && c.Parents[1] == pending.Other {
+				if e = w.restoreSparse(pending.Branch, head, pending.Sparse); e != nil {
+					return "", e
+				}
 				if e = w.ClearMerge(); e != nil {
 					return "", e
 				}
@@ -662,14 +767,21 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 	if e != nil {
 		return "", e
 	}
-	base, e := w.baseSnapshot(head)
+	treeBase := head
+	var base objectstore.Snapshot
+	if pending != nil {
+		treeBase = pending.Pending
+		base, e = w.Store.Snapshot(pending.Pending)
+	} else {
+		base, e = w.baseSnapshot(head)
+	}
 	if e != nil {
 		return "", e
 	}
 	changes := objectstore.FileChanges(base, snapshot)
 	root := ""
-	if head != "" {
-		cm, err := w.Store.Commit(head)
+	if treeBase != "" {
+		cm, err := w.Store.Commit(treeBase)
 		if err != nil {
 			return "", err
 		}
@@ -723,11 +835,20 @@ func (w *Workspace) Commit(message, author string, parents []string) (string, er
 	w.base = snapshot
 	w.indexDirty = true
 	if pending != nil {
+		if e = w.restoreSparse(branch, id, pending.Sparse); e != nil {
+			return id, e
+		}
 		if e = w.ClearMerge(); e != nil {
 			return id, e
 		}
 	}
 	return id, nil
+}
+func (w *Workspace) restoreSparse(branch, head string, sparse []string) error {
+	if slices.Equal(w.Sparse(), sparse) {
+		return nil
+	}
+	return w.Checkout(branch, head, false, false, sparse)
 }
 func replaceTracked(tx *sql.Tx, s objectstore.Snapshot) error {
 	rows, e := tx.Query(`SELECT path FROM tracked`)
@@ -987,7 +1108,11 @@ func (w *Workspace) finishCheckout(j Journal) error {
 			return e
 		}
 	}
-	b, _ := json.Marshal(j.Sparse)
+	sparse := j.Sparse
+	if sparse == nil {
+		sparse = []string{}
+	}
+	b, _ := json.Marshal(sparse)
 	if _, e = tx.Exec(`UPDATE config SET value=? WHERE key='sparse'`, string(b)); e != nil {
 		return e
 	}
@@ -997,7 +1122,19 @@ func (w *Workspace) finishCheckout(j Journal) error {
 	if e = os.Remove(filepath.Join(w.Root, ".crease", "journal.json")); e != nil {
 		return e
 	}
-	return objectstore.SyncDir(filepath.Join(w.Root, ".crease"))
+	if e = objectstore.SyncDir(filepath.Join(w.Root, ".crease")); e != nil {
+		return e
+	}
+	if pending, err := w.MergeState(); err == nil && pending != nil && pending.Branch == w.Branch() {
+		if head, err := w.Head(); err == nil && head != "" && head != pending.Head {
+			if c, err := w.Store.Commit(head); err == nil && len(c.Parents) == 2 && c.Parents[0] == pending.Head && c.Parents[1] == pending.Other && slices.Equal(w.Sparse(), pending.Sparse) {
+				if err = w.ClearMerge(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 func union(a, b objectstore.Snapshot) map[string]bool {
 	out := map[string]bool{}

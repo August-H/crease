@@ -284,12 +284,9 @@ func Run(args []string, in io.Reader, out, errOut io.Writer, version string) err
 				return errors.New("no merge is pending")
 			}
 			if args[0] == "--abort" {
-				if e = w.Checkout(m.Branch, m.Head, true, true, m.Sparse); e != nil {
-					return e
-				}
-				return w.ClearMerge()
+				return w.AbortMerge()
 			}
-			_, e = w.Commit("Merge "+m.Ref, a.author(w), []string{m.Head, m.Other})
+			_, e = w.Commit("Merge "+m.Ref, a.author(w), nil)
 			return e
 		}
 		return a.merge(w, args[0])
@@ -946,9 +943,13 @@ func (a *app) merge(w *workspace.Workspace, ref string) error {
 		originalSparse := w.Sparse()
 		selected := append([]string{}, originalSparse...)
 		if len(originalSparse) > 0 {
-			selected = append(selected, conflicts.Paths...)
+			for _, p := range conflicts.Paths {
+				if !workspace.Selected(p, selected) {
+					selected = append(selected, p)
+				}
+			}
 		}
-		if err = w.BeginMerge(workspace.MergeState{Branch: w.Branch(), Head: head, Other: other, Ref: ref, Sparse: originalSparse}); err != nil {
+		if err = w.BeginMerge(workspace.MergeState{Branch: w.Branch(), Head: head, Other: other, Ref: ref, Pending: temporary, Sparse: originalSparse}); err != nil {
 			return err
 		}
 		if err = w.Checkout(w.Branch(), temporary, false, false, selected); err != nil {
